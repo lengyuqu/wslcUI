@@ -20,17 +20,23 @@ namespace wslcUI.ViewModels;
 /// 改由窗口在构造时设置 <see cref="ConfirmAsync"/>（用它自己的 <c>Content.XamlRoot</c>）。
 /// </para>
 /// </summary>
-public partial class ContainerFilesViewModel : ObservableObject
+public partial class ContainerFilesViewModel : ObservableObject, IDisposable
 {
     private readonly IWslcClient _client;
     private CancellationTokenSource? _opCts;
+    private int _opSeq;
 
     public string ContainerName { get; }
 
     /// <summary>由窗口注入的确认回调（标题, 正文）→ 是否继续。null 时直接继续。</summary>
     public Func<string, string, Task<bool>>? ConfirmAsync { get; set; }
 
+    /// <summary>已成功加载、当前列表所对应的目录（删除/上传/下载只认它）。</summary>
     [ObservableProperty] public partial string CurrentPath { get; set; } = "/";
+
+    /// <summary>路径输入框的文本。与 <see cref="CurrentPath"/> 分开，避免「只打字未回车」
+    /// 就把后续删除/上传的目标改到半截路径上。</summary>
+    [ObservableProperty] public partial string PathInput { get; set; } = "/";
     [ObservableProperty] public partial ObservableCollection<ContainerFileEntry> Entries { get; set; } = new();
     [ObservableProperty] public partial ContainerFileEntry? SelectedEntry { get; set; }
     [ObservableProperty] public partial bool IsBusy { get; set; }
@@ -48,35 +54,53 @@ public partial class ContainerFilesViewModel : ObservableObject
         CanGoUp = ParentOf(CurrentPath) != CurrentPath;
     }
 
-    private CancellationToken BeginOp()
+    private (CancellationToken Token, int Seq) BeginOp()
     {
         _opCts?.Cancel();
+        _opCts?.Dispose();
         _opCts = new CancellationTokenSource();
-        return _opCts.Token;
+        return (_opCts.Token, ++_opSeq);
+    }
+
+    /// <summary>该序号是否仍是当前操作。旧操作不得再改任何 UI 状态。</summary>
+    private bool IsCurrent(int seq) => seq == _opSeq;
+
+    public void Dispose()
+    {
+        _opCts?.Cancel();
+        _opCts?.Dispose();
+        _opCts = null;
     }
 
     partial void OnSelectedEntryChanged(ContainerFileEntry? value) =>
         HasSelectedEntry = value is not null;
 
-    /// <summary>加载 <see cref="CurrentPath"/>。目录不存在时保留原路径并报错，不把 UI 卡在半路。</summary>
-    private async Task LoadAsync(string path)
+    /// <summary>加载指定目录。目录不存在时保留原路径并报错，不把 UI 卡在半路。</summary>
+    private async Task LoadAsync(string path, string? successStatus = null)
     {
-        var ct = BeginOp();
+        var (ct, seq) = BeginOp();
         IsBusy = true;
         Status = $"读取 {path} …";
         try
         {
             var entries = await _client.ListDirectoryAsync(ContainerName, path, ct);
+            if (!IsCurrent(seq)) return;
             CurrentPath = path;
+            PathInput = path;
             CanGoUp = ParentOf(path) != path;
             Entries = new ObservableCollection<ContainerFileEntry>(entries);
             HasEntries = Entries.Count > 0;
             SelectedEntry = null;
             IsErrorOpen = false;
-            Status = $"{path} — {Entries.Count} 项";
+            Status = successStatus ?? $"{path} — {Entries.Count} 项";
+        }
+        catch (OperationCanceledException)
+        {
+            // 被新操作取代：保持沉默，别把「用户切目录」报成错误。
         }
         catch (Exception ex)
         {
+            if (!IsCurrent(seq)) return;
             // 路径无效时不切换 CurrentPath（用户仍看到旧目录），只报错。
             ErrorMessage = ex.Message;
             IsErrorOpen = true;
@@ -85,7 +109,7 @@ public partial class ContainerFilesViewModel : ObservableObject
         }
         finally
         {
-            IsBusy = false;
+            if (IsCurrent(seq)) IsBusy = false;
         }
     }
 
@@ -94,7 +118,7 @@ public partial class ContainerFilesViewModel : ObservableObject
 
     /// <summary>导航到用户手输的路径（无效路径由 <see cref="LoadAsync"/> 报错并保持原目录）。</summary>
     [RelayCommand]
-    private Task NavigateAsync() => LoadAsync(NormalizeInputPath(CurrentPath));
+    private Task NavigateAsync() => LoadAsync(NormalizeInputPath(PathInput));
 
     [RelayCommand]
     private Task GoUpAsync()
@@ -125,21 +149,30 @@ public partial class ContainerFilesViewModel : ObservableObject
                 "\n此操作不可撤销。"))
             return;
 
-        var ct = BeginOp();
+        var (ct, seq) = BeginOp();
         IsBusy = true;
         Status = $"删除 {target} …";
         try
         {
             await _client.DeletePathAsync(ContainerName, target, ct);
-            await LoadAsync(CurrentPath);
-            Status = $"已删除 {entry.Name}";
+            if (!IsCurrent(seq)) return;
+            await LoadAsync(CurrentPath, $"已删除 {entry.Name}");
+        }
+        catch (OperationCanceledException)
+        {
+            // 被新操作取代（切换目录/刷新），不报错。
         }
         catch (Exception ex)
         {
+            if (!IsCurrent(seq)) return;
             ErrorMessage = ex.Message;
             IsErrorOpen = true;
             Status = "删除失败";
-            IsBusy = false;
+        }
+        finally
+        {
+            // LoadAsync 已接管后续状态（它会推进序号），这里只兜底没走到 LoadAsync 的情况。
+            if (IsCurrent(seq)) IsBusy = false;
         }
     }
 
@@ -150,47 +183,64 @@ public partial class ContainerFilesViewModel : ObservableObject
     public async Task UploadAsync(IReadOnlyList<string> localPaths)
     {
         if (localPaths.Count == 0) return;
-        var ct = BeginOp();
+        // 目标目录在开始时固定：上传期间用户切目录不应把后续文件丢到新目录。
+        var targetDir = CurrentPath;
+        var (ct, seq) = BeginOp();
         IsBusy = true;
-        Status = $"上传 {localPaths.Count} 项到 {CurrentPath} …";
+        Status = $"上传 {localPaths.Count} 项到 {targetDir} …";
         try
         {
             foreach (var local in localPaths)
-                await _client.CopyToContainerAsync(ContainerName, local, CurrentPath, ct);
-            await LoadAsync(CurrentPath);
-            Status = $"已上传 {localPaths.Count} 项到 {CurrentPath}";
+                await _client.CopyToContainerAsync(ContainerName, local, targetDir, ct);
+            if (!IsCurrent(seq)) return;
+            await LoadAsync(CurrentPath, $"已上传 {localPaths.Count} 项到 {targetDir}");
+        }
+        catch (OperationCanceledException)
+        {
+            // 被新操作取代，不报错。
         }
         catch (Exception ex)
         {
+            if (!IsCurrent(seq)) return;
             ErrorMessage = ex.Message;
             IsErrorOpen = true;
             Status = "上传失败";
-            IsBusy = false;
+        }
+        finally
+        {
+            if (IsCurrent(seq)) IsBusy = false;
         }
     }
 
     /// <summary>把容器内一个条目下载到本地**文件**路径（目录会被 <c>container cp</c> 递归拷出）。</summary>
     public async Task DownloadAsync(ContainerFileEntry entry, string localPath)
     {
-        var ct = BeginOp();
+        // 源路径在开始时固定：下载期间切目录不应改到别的文件。
+        var sourcePath = Combine(CurrentPath, entry.Name);
+        var (ct, seq) = BeginOp();
         IsBusy = true;
         Status = $"下载 {entry.Name} …";
         try
         {
-            await _client.CopyFromContainerAsync(
-                ContainerName, Combine(CurrentPath, entry.Name), localPath, ct);
+            await _client.CopyFromContainerAsync(ContainerName, sourcePath, localPath, ct);
+            if (!IsCurrent(seq)) return;
             Status = $"已下载到 {localPath}";
             IsErrorOpen = false;
         }
+        catch (OperationCanceledException)
+        {
+            // 被新操作取代，不报错。
+        }
         catch (Exception ex)
         {
+            if (!IsCurrent(seq)) return;
             ErrorMessage = ex.Message;
             IsErrorOpen = true;
             Status = "下载失败";
         }
         finally
         {
-            IsBusy = false;
+            if (IsCurrent(seq)) IsBusy = false;
         }
     }
 

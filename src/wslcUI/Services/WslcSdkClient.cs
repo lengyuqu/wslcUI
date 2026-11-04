@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text;
@@ -127,9 +128,12 @@ public sealed class WslcSdkClient : IWslcClient, IDisposable
 
         var cliImages = await WslcCli.ListImagesAsync(ct);
 
+        // SDK 给完整 64 位 sha256，CLI 只给 12 位短 ID —— 用短 ID 作键才能真正去重。
+        static string ImageKey(string id) => id.Length > 12 ? id[..12] : id;
+
         var byId = new Dictionary<string, UiImageInfo>(StringComparer.OrdinalIgnoreCase);
-        foreach (var i in sdkImages) byId[i.Id] = i;
-        foreach (var i in cliImages) byId.TryAdd(i.Id, i);
+        foreach (var i in sdkImages) byId[ImageKey(i.Id)] = i;
+        foreach (var i in cliImages) byId.TryAdd(ImageKey(i.Id), i);
         return byId.Values.ToList();
     }
 
@@ -162,9 +166,15 @@ public sealed class WslcSdkClient : IWslcClient, IDisposable
         using var container = session.CreateContainer(settings);
 
         var sb = new StringBuilder();
+        var sbGate = new object();
         var tcs = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
-        container.InitProcess.OutputReceived += data => sb.Append(Encoding.UTF8.GetString(data.ToArray()));
-        container.InitProcess.ErrorReceived  += data => sb.Append(Encoding.UTF8.GetString(data.ToArray()));
+        void Append(byte[] data)
+        {
+            var text = Encoding.UTF8.GetString(data);
+            lock (sbGate) sb.Append(text);
+        }
+        container.InitProcess.OutputReceived += data => Append(data.ToArray());
+        container.InitProcess.ErrorReceived  += data => Append(data.ToArray());
         container.InitProcess.Exited        += code => tcs.TrySetResult(code);
 
         container.Start();
@@ -177,11 +187,11 @@ public sealed class WslcSdkClient : IWslcClient, IDisposable
             // 取消时不能只抛异常：容器已经 Start，放着不管会在后台继续运行。
             // Stop 后不能 Start（2.9.9 限制），但 Delete(Force) 仍可用。
             try { container.Stop(Signal.SIGTERM, TimeSpan.FromSeconds(5)); } catch { /* best effort */ }
-            container.Delete(DeleteContainerOption.Force);
+            try { container.Delete(DeleteContainerOption.Force); } catch { /* 清理失败不能盖住原取消异常 */ }
             throw;
         }
         container.Delete(DeleteContainerOption.Force);
-        return sb.ToString();
+        lock (sbGate) return sb.ToString();
     }
 
     // SDK gap → CLI bridge (see WslcCli.cs).
@@ -373,8 +383,11 @@ public sealed class WslcSdkClient : IWslcClient, IDisposable
 
     private static (string Repo, string Tag) SplitName(string name)
     {
+        // 只有「最后一个 / 之后的冒号」才是 tag 分隔符：
+        // localhost:5000/app 是「带端口的仓库、默认 tag」，不是 repo=localhost、tag=5000/app。
+        var slash = name.LastIndexOf('/');
         var i = name.LastIndexOf(':');
-        return i < 0 ? (name, "latest") : (name[..i], name[(i + 1)..]);
+        return i > slash ? (name[..i], name[(i + 1)..]) : (name, "latest");
     }
 
     private static string FormatBytes(ulong bytes)
@@ -383,7 +396,9 @@ public sealed class WslcSdkClient : IWslcClient, IDisposable
         string[] units = { "B", "KB", "MB", "GB", "TB" };
         var u = 0;
         while (v >= 1024 && u < units.Length - 1) { v /= 1024; u++; }
-        return $"{v:0.##} {units[u]}";
+        // SizeParser / 维护页合计按不变文化解析：这里若用当前区域格式化，
+        // 逗号小数区域会产出 "14,2 KB"，被解析器判为不可识别而静默漏算。
+        return $"{v.ToString("0.##", CultureInfo.InvariantCulture)} {units[u]}";
     }
 
     private static string ToHex(Windows.Storage.Streams.IBuffer? buffer)

@@ -122,7 +122,7 @@
                 <TextBlock Grid.Column="1" VerticalAlignment="Center" FontSize="12.5" MinWidth="28"
                            HorizontalAlignment="Right" Margin="0,0,10,0"
                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                           Text="{x:Bind ViewModel.Maintenance.ImageCountText, Mode=OneWay}" />
+                           Text="" />
                 <Button Grid.Column="2" Content="清理全部镜像" MinWidth="96"
                         Command="{x:Bind ViewModel.Maintenance.PruneUnusedImagesCommand}"
                         IsEnabled="{x:Bind ViewModel.Maintenance.CanPrune, Mode=OneWay}" />

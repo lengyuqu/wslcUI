@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -27,6 +28,37 @@ public sealed partial class ContainersView : UserControl
     {
         ViewModel = App.Services.GetRequiredService<MainViewModel>();
         InitializeComponent();
+        // 多选模式是 VM 状态，ListView.SelectionMode 必须跟着它走 ——
+        // 等到下一次 SelectionChanged 再切会吞掉用户的第一次勾选。
+        ViewModel.PropertyChanged += OnViewModelPropertyChanged;
+        SyncSelectionMode();
+    }
+
+    private void OnViewModelPropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName == nameof(MainViewModel.IsSelectMode))
+            SyncSelectionMode();
+    }
+
+    private void SyncSelectionMode()
+    {
+        var want = ViewModel.IsSelectMode
+            ? ListViewSelectionMode.Multiple
+            : ListViewSelectionMode.Single;
+        if (ContainersList.SelectionMode != want)
+            ContainersList.SelectionMode = want;
+
+        if (ViewModel.IsSelectMode)
+            SyncSelectedNames();
+    }
+
+    private void SyncSelectedNames()
+    {
+        var names = ContainersList.SelectedItems
+            .OfType<ContainerInfo>()
+            .Select(c => c.Name)
+            .ToList();
+        ViewModel.SetBulkSelection(names);
     }
 
     /// <summary>行内「终端」：exec 一个交互式 shell。选中项由列表 TwoWay 绑定保证。</summary>
@@ -57,22 +89,9 @@ public sealed partial class ContainersView : UserControl
     /// </summary>
     private void ContainersList_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        // SelectionMode 只能在模式真变化时切一次，否则会递归触发本事件。
-        var want = ViewModel.IsSelectMode
-            ? ListViewSelectionMode.Multiple
-            : ListViewSelectionMode.Single;
-        if (ContainersList.SelectionMode != want)
-        {
-            ContainersList.SelectionMode = want;
-            return; // 模式切换会再次触发本事件，下一轮再同步名字
-        }
-
-        if (sender is not ListView list) return;
-        var names = list.SelectedItems
-            .OfType<ContainerInfo>()
-            .Select(c => c.Name)
-            .ToList();
-        ViewModel.SetBulkSelection(names);
+        // 单选模式由 TwoWay 的 SelectedItem 管；多选模式才需要把勾选同步给批量操作。
+        if (!ViewModel.IsSelectMode) return;
+        SyncSelectedNames();
     }
 
     /// <summary>进入/退出多选。走 VM 命令而非直接改 IsSelectMode，以保留「退出时清空勾选」的清理逻辑。</summary>
@@ -84,7 +103,9 @@ public sealed partial class ContainersView : UserControl
 
     private void SelectAllVisible_Click(object sender, RoutedEventArgs e)
     {
-        if (ViewModel.SelectAllVisibleCommand.CanExecute(null))
-            ViewModel.SelectAllVisibleCommand.Execute(null);
+        // 必须操作 ListView 本身：只改 VM 的 SelectedNames 不会让行上的勾选状态变化，
+        // 勾选集合与界面就会各说各话。
+        if (!ViewModel.IsSelectMode) return;
+        ContainersList.SelectAll();
     }
 }

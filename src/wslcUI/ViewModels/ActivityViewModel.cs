@@ -106,7 +106,9 @@ public sealed partial class ActivityViewModel : ObservableObject
         try
         {
             _eventStream.Start(since);
-            IsEventStreamRunning = true;
+            // 以子进程的真实状态为准：Start 可能因已取消的令牌提前返回。
+            IsEventStreamRunning = _eventStream.IsRunning;
+            if (!IsEventStreamRunning) return;
             StatusRequested?.Invoke(this, "正在监听容器事件…");
         }
         catch (Exception ex)

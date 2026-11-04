@@ -78,6 +78,15 @@ public class UserSettingsTests : IDisposable
     }
 
     [Fact]
+    public void LoadTheme_numeric_undefined_enum_returns_null()
+    {
+        // Enum.TryParse 会接受 "3"，但 ApplicationTheme 只有 Light/Dark；
+        // 不校验 IsDefined 会把非法值交给 Application.RequestedTheme。
+        File.WriteAllText(_tmpFile, """{"theme":"3"}""");
+        Assert.Null(UserSettings.LoadTheme(_tmpFile));
+    }
+
+    [Fact]
     public void SaveTheme_writes_valid_json()
     {
         UserSettings.SaveTheme(ApplicationTheme.Dark, _tmpFile);

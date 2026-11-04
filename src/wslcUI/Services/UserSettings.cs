@@ -35,7 +35,8 @@ public static class UserSettings
             using var fs = File.OpenRead(path);
             var doc = JsonDocument.Parse(fs);
             if (doc.RootElement.TryGetProperty("theme", out var t) &&
-                Enum.TryParse<ApplicationTheme>(t.GetString(), ignoreCase: true, out var theme))
+                Enum.TryParse<ApplicationTheme>(t.GetString(), ignoreCase: true, out var theme) &&
+                Enum.IsDefined(theme))
                 return theme;
         }
         catch

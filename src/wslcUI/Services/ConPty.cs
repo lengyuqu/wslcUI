@@ -64,7 +64,7 @@ internal sealed class PseudoConsole : IDisposable
     private static extern int CreatePseudoConsole(Coord size, IntPtr hInput, IntPtr hOutput, uint dwFlags, out IntPtr phPC);
 
     [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern void ResizePseudoConsole(IntPtr hPC, Coord size);
+    private static extern int ResizePseudoConsole(IntPtr hPC, Coord size);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern void ClosePseudoConsole(IntPtr hPC);
@@ -179,8 +179,20 @@ internal sealed class PseudoConsole : IDisposable
                     throw new InvalidOperationException($"CreateProcessW err={Marshal.GetLastWin32Error()}");
                 CloseHandle(inR); inR = IntPtr.Zero;
                 CloseHandle(outW); outW = IntPtr.Zero;
-                WaitForSingleObject(pi.hProcess, 5000);
-                GetExitCodeProcess(pi.hProcess, out exitCode);
+                var wait = WaitForSingleObject(pi.hProcess, 5000);
+                if (wait != 0)
+                {
+                    // 探针超时/失败：必须杀掉子进程，否则每次探测泄漏一对 conhost+cmd；
+                    // 并记为探针失败（0xFFFFFFFF）——STILL_ACTIVE(259) 不是真实退出码，
+                    // 把它缓存 5 分钟会让可用终端被误报为故障。
+                    try { TerminateProcess(pi.hProcess, 1); } catch { /* best effort */ }
+                    WaitForSingleObject(pi.hProcess, 1000);
+                    exitCode = unchecked((int)0xFFFFFFFF);
+                }
+                else
+                {
+                    GetExitCodeProcess(pi.hProcess, out exitCode);
+                }
                 CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
             }
             catch
@@ -297,7 +309,8 @@ internal sealed class PseudoConsole : IDisposable
             if (read == 0) break;
             var chunk = new byte[read];
             Array.Copy(buf, chunk, read);
-            OutputReceived?.Invoke(chunk);
+            try { OutputReceived?.Invoke(chunk); }
+            catch { /* 订阅方异常绝不能杀读线程（未处理异常会让整个进程退出） */ }
         }
     }
 
@@ -311,7 +324,9 @@ internal sealed class PseudoConsole : IDisposable
     public void Resize(int cols, int rows)
     {
         if (_hPC == IntPtr.Zero) return;
-        ResizePseudoConsole(_hPC, new Coord { X = (short)cols, Y = (short)rows });
+        var hr = ResizePseudoConsole(_hPC, new Coord { X = (short)cols, Y = (short)rows });
+        if (hr != 0)
+            System.Diagnostics.Debug.WriteLine($"[wslcUI] ResizePseudoConsole 失败: hr=0x{hr:X8}");
     }
 
     public void Dispose()
@@ -325,32 +340,38 @@ internal sealed class PseudoConsole : IDisposable
         if (_hPC != IntPtr.Zero) { ClosePseudoConsole(_hPC); _hPC = IntPtr.Zero; }
         if (_hInWrite != IntPtr.Zero) { CloseHandle(_hInWrite); _hInWrite = IntPtr.Zero; }
 
-        // 关子进程交给后台线程：ClosePseudoConsole **不保证**带走 wslc.exe
-        // （attach 场景它仍附着在容器里），而等它退出再终止是"最多两秒"的阻塞动作，
-        // 绝不能压在 UI 线程的关窗路径上。hProcess 所有权随闭包移交，
-        // ReleaseHandles 不再关它（否则后台线程等到的是一个已失效句柄）。
+        // 关子进程 + 等读线程退出 + 释放句柄全部放到后台线程：
+        // ClosePseudoConsole **不保证**带走 wslc.exe（attach 场景它仍附着在容器里），
+        // 等它退出最多两秒；Join 读线程也可能两秒 —— 两者都不能压在 UI 关窗路径上。
+        // hProcess 所有权随闭包移交，ReleaseHandles 不再关它。
         var hProcess = _pi.hProcess;
         _pi.hProcess = IntPtr.Zero;
-        if (hProcess != IntPtr.Zero)
-            ThreadPool.QueueUserWorkItem(static state =>
-            {
-                var h = (IntPtr)state!;
-                // WAIT_OBJECT_0 = 0：ClosePseudoConsole 之后通常立刻就退了。
-                if (WaitForSingleObject(h, 1500) != 0)
-                {
-                    try { TerminateProcess(h, 1); } catch { /* 已退出/权限，尽力而为 */ }
-                    WaitForSingleObject(h, 1000);
-                }
-                CloseHandle(h);
-            }, hProcess);
+        var reader = _reader;
+        var cts = _cts;
+        ThreadPool.QueueUserWorkItem(static state =>
+        {
+            var (proc, readerThread, source, self) =
+                ((IntPtr, Thread?, CancellationTokenSource, PseudoConsole))state!;
 
-        // 先等读线程退出 ReadFile，再关 _hOutRead：关闭一个正被同步 ReadFile
-        // 使用的句柄是未定义行为（可能读到复用句柄的数据甚至 AV）。
-        // Join 超时（管道 2 秒内没断）时**故意不关 _hOutRead** —— 泄漏一个内核对象
-        // 远好于制造一次未定义行为，读线程本身是后台线程、随进程退出收尾。
-        var readerDone = _reader is null || _reader.Join(2000);
-        ReleaseHandles(releaseOutRead: readerDone);
-        _cts.Dispose();
+            if (proc != IntPtr.Zero)
+            {
+                // WAIT_OBJECT_0 = 0：ClosePseudoConsole 之后通常立刻就退了。
+                if (WaitForSingleObject(proc, 1500) != 0)
+                {
+                    try { TerminateProcess(proc, 1); } catch { /* 已退出/权限，尽力而为 */ }
+                    WaitForSingleObject(proc, 1000);
+                }
+                CloseHandle(proc);
+            }
+
+            // 先等读线程退出 ReadFile，再关 _hOutRead：关闭一个正被同步 ReadFile
+            // 使用的句柄是未定义行为（可能读到复用句柄的数据甚至 AV）。
+            // Join 超时（管道 2 秒内没断）时**故意不关 _hOutRead** —— 泄漏一个内核对象
+            // 远好于制造一次未定义行为，读线程本身是后台线程、随进程退出收尾。
+            var readerDone = readerThread is null || readerThread.Join(2000);
+            self.ReleaseHandles(releaseOutRead: readerDone);
+            source.Dispose();
+        }, (hProcess, reader, cts, this));
     }
 
     /// <summary>

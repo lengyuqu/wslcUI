@@ -421,4 +421,31 @@ public class TableParserTests
         Assert.Empty(boundaries);
         Assert.Equal(-1, index);
     }
+
+    // ================= 前导警告行（含 2+ 空格）不能当表头 =================
+    // 历史 bug 类：取「第一条能切成多列的行」会把 wslc 的警告/提示行当表头，
+    // 结果退出码 0 + 空列表，UI 谎报「0 个资源」。三个解析器都要按 caption 校验。
+
+    private const string WarningPreamble = "WARNING   something happened\n";
+
+    [Fact]
+    public void ParseNetworkList_WideGapPreamble_StillFindsHeader()
+    {
+        var rows = WslcCli.ParseNetworkList(WarningPreamble + NetworkRealOutput);
+        Assert.Equal(3, rows.Count);
+    }
+
+    [Fact]
+    public void ParseImageList_WideGapPreamble_StillFindsHeader()
+    {
+        var rows = WslcCli.ParseImageList(WarningPreamble + ImagesRealOutput);
+        Assert.Equal(3, rows.Count);
+    }
+
+    [Fact]
+    public void ParseStats_WideGapPreamble_StillFindsHeader()
+    {
+        var s = Assert.Single(WslcCli.ParseStats(WarningPreamble + StatsZhOutput));
+        Assert.Equal("wslc-pg", s.Container);
+    }
 }

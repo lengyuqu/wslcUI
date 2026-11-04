@@ -23,8 +23,8 @@ public sealed partial class StatsViewModel : FilteredListViewModel<StatInfo>
 {
     private readonly IResourceAccess _res;
 
-    /// <summary>请求写状态栏文本。</summary>
-    public event EventHandler<string>? StatusRequested;
+    /// <summary>选中行变化（壳据此切换 sparkline 目标）。</summary>
+    public event EventHandler? SelectionChanged;
 
     /// <summary>请求按统一规则报错。</summary>
     public event EventHandler<Exception>? ErrorRaised;
@@ -49,15 +49,19 @@ public sealed partial class StatsViewModel : FilteredListViewModel<StatInfo>
         "Mem" => item.Mem,
         "MemPercent" => item.MemPercent,
         "NetIo" => item.NetIo,
+        "BlockIo" => item.BlockIo,
         "Pids" => item.Pids,
         _ => item.Container,
     };
 
     /// <summary>统计页除容器名外全是数值列，都要按量级比（"451MB" vs "1.5GB"）。</summary>
     protected override bool IsNumericColumn(string column) => column is
-        "Cpu" or "Mem" or "MemPercent" or "NetIo" or "Pids";
+        "Cpu" or "Mem" or "MemPercent" or "NetIo" or "BlockIo" or "Pids";
 
     protected override string BusinessKeyOf(StatInfo item) => item.Container;
+
+    protected override void OnSelectionChanged(StatInfo? value) =>
+        SelectionChanged?.Invoke(this, EventArgs.Empty);
 
     partial void OnIsRefreshingChanged(bool value) => CanRefresh = !value;
 

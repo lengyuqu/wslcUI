@@ -816,12 +816,9 @@ internal static class WslcCli
             await Task.Delay(25, ct).ConfigureAwait(false);
         }
 
-        string stderr;
-        try { stderr = await stderrTask.ConfigureAwait(false); }
-        catch (OperationCanceledException) { stderr = ""; }
-
-        // 进程还在跑 => 是「空闲即止」之后我们主动 Kill 的（事件流永不 EOF），
-        // 此时 ExitCode 会是 -1，没有任何诊断价值，不能据此判定失败。
+        // 先判断是否自退、再主动 Kill，最后才等 stderr —— 顺序反了会永久挂起：
+        // `wslc events` 永不自行退出，stderr 管道也就永不 EOF，先 await stderrTask
+        // 等于等一个永远不完成的任务（默认 CancellationToken.None 时死锁）。
         bool selfExited = proc.HasExited;
         if (!selfExited)
         {
@@ -830,13 +827,21 @@ internal static class WslcCli
         try { await proc.WaitForExitAsync(CancellationToken.None).ConfigureAwait(false); }
         catch { /* best effort */ }
 
+        string stderr;
+        try { stderr = await stderrTask.ConfigureAwait(false); }
+        catch (OperationCanceledException) { stderr = ""; }
+
+        // OutputDataReceived 可能还有最后一次回调在途；与写侧共用 gate 取快照。
+        List<ContainerEvent> snapshot;
+        lock (gate) snapshot = new List<ContainerEvent>(collected);
+
         // 有事件就不算失败（窗口内确实发生过事）；一条都没有时，只有「wslc 自己
         // 退出且非 0」才算真失败 —— 「最近 1h 无事件」的空历史不该被误报成错误
         // （verify V12a 回归，2026-10-06）。
-        if (collected.Count == 0 && selfExited && proc.ExitCode != 0)
+        if (snapshot.Count == 0 && selfExited && proc.ExitCode != 0)
             throw CliFailed("wslc events", proc.ExitCode, stderr);
 
-        return collected;
+        return snapshot;
     }
 
     // ---- 容器内文件系统（文件浏览窗口）----
@@ -1162,10 +1167,12 @@ internal static class WslcCli
             try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { /* best effort */ }
         });
 
-        // 先把 stdin 写完并关闭，再排空输出流。
-        // 顺序很关键：写 stdin 时进程可能已经在往 stdout 灌数据
-        // （login 失败时 stdout/stderr 都有内容），若先把 stdout 排空、
-        // 再写 stdin，进程却在等 stdin 就会互锁。
+        // 两个流必须**并发**排空，而且要在写 stdin 之前就启动：子进程完全可能
+        // 在读 stdin 前先往 stdout/stderr 灌满 4 KB 管道（login 失败时两边都有
+        // 内容）——先 WriteAsync 会双向阻塞。串行读同理。
+        var stdoutTask = proc.StandardOutput.ReadToEndAsync(ct);
+        var stderrTask = proc.StandardError.ReadToEndAsync(ct);
+
         // 写完立刻 Close() 发 EOF —— 否则 wslc 会一直等更多输入而永不退出。
         if (stdin is not null)
         {
@@ -1174,12 +1181,6 @@ internal static class WslcCli
             proc.StandardInput.Close();
         }
 
-        // 两个流必须**并发**排空：串行 await（先 stdout 再 stderr）时，子进程若在
-        // stdout 结束前写满 stderr 的管道缓冲（默认 4 KB）就会阻塞在写侧，stdout
-        // 随之永不 EOF —— 双向等待，永久挂起。wslc 报错时 stderr 常带完整错误码与
-        // 上下文（WSL 未安装的引导文案尤其长），超过 4 KB 完全可能。
-        var stdoutTask = proc.StandardOutput.ReadToEndAsync(ct);
-        var stderrTask = proc.StandardError.ReadToEndAsync(ct);
         await Task.WhenAll(stdoutTask, stderrTask).ConfigureAwait(false);
         await proc.WaitForExitAsync(ct).ConfigureAwait(false);
         return (proc.ExitCode, stdoutTask.Result, stderrTask.Result);
@@ -1331,9 +1332,13 @@ internal static class WslcCli
             }
 
             // 键值行：「键: 值」。设置文件的值是路径（含 Windows 盘符冒号 C:\…），
-            // 所以只在**第一个**冒号处切分，值里的冒号必须原样保留。
-            var colon = line.IndexOf(':');
-            if (colon < 0) colon = line.IndexOf('：');
+            // 所以只在**最靠前**的冒号处切分（ASCII/全角都算）——
+            // 不能先找 ASCII 冒号：`设置文件：C:\…` 会把盘符冒号当分隔符。
+            var colonAscii = line.IndexOf(':');
+            var colonWide = line.IndexOf('：');
+            var colon = colonAscii < 0 ? colonWide
+                : colonWide < 0 ? colonAscii
+                : Math.Min(colonAscii, colonWide);
             if (colon <= 0) continue;
 
             var key = line[..colon].Trim();
@@ -1739,7 +1744,7 @@ internal static class WslcCli
     internal static IReadOnlyList<NetworkInfo> ParseNetworkList(string output)
     {
         var result = new List<NetworkInfo>();
-        var (headerLine, boundaries, headerIdx) = LocateHeader(output);
+        var (headerLine, boundaries, headerIdx) = LocateHeader(output, HasNetworkCaptions);
         if (headerLine is null) return result;
 
         var nameIdx = FindColumn(boundaries, headerLine, "名称");
@@ -1874,6 +1879,8 @@ internal static class WslcCli
 
     private static void AddStatFromJson(List<StatInfo> sink, JsonElement el)
     {
+        if (el.ValueKind != JsonValueKind.Object) return;
+
         var name = GetJsonString(el, "Name");
         if (name.Length == 0) return;
 
@@ -1909,6 +1916,7 @@ internal static class WslcCli
     }
 
     private static string GetJsonString(JsonElement el, string name) =>
+        el.ValueKind == JsonValueKind.Object &&
         el.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String
             ? v.GetString() ?? ""
             : "";
@@ -1925,7 +1933,7 @@ internal static class WslcCli
     internal static IReadOnlyList<StatInfo> ParseStats(string output)
     {
         var result = new List<StatInfo>();
-        var (headerLine, boundaries, headerIdx) = LocateHeader(output);
+        var (headerLine, boundaries, headerIdx) = LocateHeader(output, HasStatsCaptions);
         if (headerLine is null) return result;
 
         // Locate columns by caption. Names that contain a space ("CPU 百分比",
@@ -1979,7 +1987,7 @@ internal static class WslcCli
     internal static IReadOnlyList<ImageInfo> ParseImageList(string output)
     {
         var result = new List<ImageInfo>();
-        var (headerLine, boundaries, headerIdx) = LocateHeader(output);
+        var (headerLine, boundaries, headerIdx) = LocateHeader(output, HasImageCaptions);
         if (headerLine is null) return result;
 
         var repoIdx = FindColumn(boundaries, headerLine, "存储库");
@@ -2024,7 +2032,16 @@ internal static class WslcCli
     /// returns its text + boundaries + index. Returns (null, _, -1) if no
     /// header is found.
     /// </summary>
-    internal static (string? Header, int[] Boundaries, int HeaderIndex) LocateHeader(string output)
+    internal static (string? Header, int[] Boundaries, int HeaderIndex) LocateHeader(string output) =>
+        LocateHeader(output, static (_, _) => true);
+
+    /// <summary>
+    /// 带表头校验的重载：只有 <paramref name="isHeader"/> 认可的行才算表头。
+    /// 各解析器传入自己的必需 caption，避免把 wslc 的警告/提示行当成表头后
+    /// 静默返回空列表（退出码仍是 0，UI 会谎报「0 个资源」）。
+    /// </summary>
+    private static (string? Header, int[] Boundaries, int HeaderIndex) LocateHeader(
+        string output, Func<int[], string, bool> isHeader)
     {
         var lines = output.Split('\n');
         for (int i = 0; i < lines.Length; i++)
@@ -2034,10 +2051,22 @@ internal static class WslcCli
             if (line.StartsWith("---", StringComparison.Ordinal)) continue;
             var b = ComputeColumnBoundaries(line);
             if (b is null || b.Length < 3) continue;
+            if (!isHeader(b, line)) continue;
             return (line, b, i);
         }
         return (null, Array.Empty<int>(), -1);
     }
+
+    private static bool HasNetworkCaptions(int[] b, string line) =>
+        FindColumn(b, line, "名称") >= 0 || FindColumn(b, line, "NAME") >= 0;
+
+    private static bool HasImageCaptions(int[] b, string line) =>
+        (FindColumn(b, line, "存储库") >= 0 || FindColumn(b, line, "REPOSITORY") >= 0) &&
+        (FindColumn(b, line, "图像 ID") >= 0 || FindColumn(b, line, "IMAGE ID") >= 0);
+
+    private static bool HasStatsCaptions(int[] b, string line) =>
+        (FindColumn(b, line, "名称") >= 0 || FindColumn(b, line, "NAME") >= 0) &&
+        (FindColumn(b, line, "CPU 百分比") >= 0 || FindColumn(b, line, "CPU %") >= 0);
 
     /// <summary>
     /// 这一行是否带容器表必需的三个列名。按 caption 判断、不看位置 ——

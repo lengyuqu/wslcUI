@@ -528,7 +528,8 @@ public partial class MainViewModel : ObservableObject, IDisposable, IResourceAcc
 
         // 统计页列表子 VM：只吃 IResourceAccess，刷新入口由壳实现（快照后要回填容器）。
         StatsPage = new StatsViewModel(this);
-        StatsPage.StatusRequested += (_, text) => Status = text;
+        // 统计页选中行也要驱动右侧曲线目标（拆分 SelectedStat 时漏掉的钩子）。
+        StatsPage.SelectionChanged += (_, _) => RebuildSparklineTarget();
         StatsPage.ErrorRaised += (_, ex) => ShowError(ex);
 
         RecomputeCanStates();
@@ -543,6 +544,7 @@ public partial class MainViewModel : ObservableObject, IDisposable, IResourceAcc
     partial void OnIsBusyChanged(bool value)
     {
         RecomputeCanStates();
+        RefreshCommand.NotifyCanExecuteChanged();
         // 维护页的 prune 按钮原先由 CanPrune = !IsBusy 守门。拆成子 VM 后它只看
         // 自己的 IsPruning，会把「主刷新正在进行」漏掉 —— 这里把全局忙碌同步过去，
         // 保住「任何长操作期间都不该并发 prune」这条原有约束。
@@ -1061,6 +1063,9 @@ public partial class MainViewModel : ObservableObject, IDisposable, IResourceAcc
     {
         MergeStatsIntoContainers();
         ApplyFilter();
+        // 容器状态是就地合并的（实例不变），OnSelectedContainerChanged 不会触发；
+        // 不补这一下，刷新后「附加 / 浏览文件」会停留在旧状态。
+        RecomputeCanStates();
 
         // 卷页在当前可见时，新一次 Refresh 容器列表可能改写 Mounts；
         // 重新扫一次确保反向映射不陈旧。
@@ -1087,14 +1092,28 @@ public partial class MainViewModel : ObservableObject, IDisposable, IResourceAcc
         "Mem" => "内存",
         "MemPercent" => "内存%",
         "NetIo" => "网络 I/O",
+        "BlockIo" => "块 I/O",
         "Pids" => "PID",
         _ => column,
     };
 
     // ---------------- 命令 ----------------
 
-    [RelayCommand]
+    [RelayCommand(CanExecute = nameof(CanRefresh))]
     private async Task RefreshAsync()
+    {
+        if (IsBusy) return;
+        await RefreshAllAsync();
+    }
+
+    private bool CanRefresh() => !IsBusy;
+
+    /// <summary>
+    /// 全量刷新本体。与 <see cref="RefreshAsync"/> 分开是因为「启动 / 停止 / 删除」
+    /// 成功后要在自己已经持锁（IsBusy=true）的状态下内部刷新；若走命令入口会被
+    /// CanExecute / IsBusy 守卫挡掉。
+    /// </summary>
+    private async Task RefreshAllAsync()
     {
         var ct = BeginOp();
         IsBusy = true;
@@ -1147,7 +1166,7 @@ public partial class MainViewModel : ObservableObject, IDisposable, IResourceAcc
         try
         {
             await _client.StartAsync(name, ct);
-            await RefreshAsync();
+            await RefreshAllAsync();
         }
         catch (System.Exception ex)
         {
@@ -1170,7 +1189,7 @@ public partial class MainViewModel : ObservableObject, IDisposable, IResourceAcc
         try
         {
             await _client.StopAsync(name, ct);
-            await RefreshAsync();
+            await RefreshAllAsync();
         }
         catch (System.Exception ex)
         {
@@ -1194,7 +1213,7 @@ public partial class MainViewModel : ObservableObject, IDisposable, IResourceAcc
         {
             // wslc restart（2.9.12+）：运行中的重启、未运行的直接启动
             await _client.RestartAsync(name, ct);
-            await RefreshAsync();
+            await RefreshAllAsync();
         }
         catch (System.Exception ex)
         {
@@ -1222,7 +1241,7 @@ public partial class MainViewModel : ObservableObject, IDisposable, IResourceAcc
         {
             await _client.DeleteContainerAsync(name, ct);
             SelectedContainer = null;
-            await RefreshAsync();
+            await RefreshAllAsync();
         }
         catch (System.Exception ex)
         {
@@ -1408,6 +1427,7 @@ public partial class MainViewModel : ObservableObject, IDisposable, IResourceAcc
     [RelayCommand]
     private void ToggleSelectMode()
     {
+        IsSelectMode = !IsSelectMode;
         if (!IsSelectMode) SetBulkSelection(Array.Empty<string>());
     }
 

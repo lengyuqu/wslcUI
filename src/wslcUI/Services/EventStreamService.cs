@@ -79,6 +79,10 @@ internal sealed class EventStreamService : IDisposable
     /// <exception cref="FileNotFoundException">找不到 wslc.exe（与其它 CLI 桥接一致的引导文案）。</exception>
     public void Start(string? since = null, CancellationToken ct = default)
     {
+        // 已取消的令牌：直接当「启动后立刻被取消」，不创建进程也不注册回调
+        // （已触发的 CancellationTokenRegistration 会让 Stop 陷入自我等待）。
+        if (ct.IsCancellationRequested) return;
+
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);

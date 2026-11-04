@@ -168,7 +168,7 @@ public sealed partial class MaintenanceViewModel : ObservableObject
 
     [RelayCommand]
     private Task PruneUnusedImagesAsync() => RunPruneAsync(
-        $"未使用的镜像（共 {ImageCountText} 个）",
+        "未使用的镜像",
         "清理所有未使用的镜像",
         "⚠️ 这是高风险操作：会删除**所有没有被容器引用**的镜像，**包括带标签的**。\n" +
         "之后需要重新 pull 或重新 build 才能再用。\n\n确定继续吗？",

@@ -222,7 +222,7 @@
                                 <Button Grid.Column="0" Content="启动" HorizontalAlignment="Stretch"
                                         Command="{x:Bind ViewModel.StartCommand}"
                                         IsEnabled="{x:Bind ViewModel.CanActOnContainer, Mode=OneWay}" />
-                                <Button Content="重启" HorizontalAlignment="Stretch"
+                                <Button Grid.Column="1" Content="重启" HorizontalAlignment="Stretch"
                                         Command="{x:Bind ViewModel.RestartCommand}"
                                         IsEnabled="{x:Bind ViewModel.CanActOnContainer, Mode=OneWay}" />
                                 <Button Grid.Column="2" Content="停止" HorizontalAlignment="Stretch"
@@ -237,7 +237,7 @@
                                 <Button Grid.Column="0" Content="查看日志" HorizontalAlignment="Stretch"
                                         Command="{x:Bind ViewModel.ShowLogsCommand}"
                                         IsEnabled="{x:Bind ViewModel.CanActOnContainer, Mode=OneWay}" />
-                                <Button Content="打开终端" HorizontalAlignment="Stretch"
+                                <Button Grid.Column="1" Content="打开终端" HorizontalAlignment="Stretch"
                                         Click="OpenTerminal_Click"
                                         IsEnabled="{x:Bind ViewModel.CanActOnContainer, Mode=OneWay}" />
                             </Grid>
@@ -255,14 +255,15 @@
                                     Foreground="{ThemeResource SystemFillColorCriticalBrush}" />
                         </StackPanel>
                     </StackPanel>
-                    <StackPanel Padding="16,14" Spacing="8">
-                        </StackPanel>
-                        <TextBlock Text="未选择容器" FontSize="14"
-                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                        <TextBlock Text="在左侧列表中选择一个容器，这里会显示它的属性与可执行操作。双击列表行可直接打开终端。"
-                                   FontSize="12.5" TextWrapping="Wrap" LineHeight="20"
-                                   Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
-                    </StackPanel>
+                </StackPanel>
+                <StackPanel Padding="16,14" Spacing="8"
+                            Visibility="{x:Bind conv:BoolConverters.InvertToVisibility(ViewModel.HasSelectedContainer), Mode=OneWay}">
+                    <TextBlock Text="未选择容器" FontSize="14"
+                               Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                    <TextBlock Text="在左侧列表中选择一个容器，这里会显示它的属性与可执行操作。双击列表行可直接打开终端。"
+                               FontSize="12.5" TextWrapping="Wrap" LineHeight="20"
+                               Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
+                </StackPanel>
                 </StackPanel>
 
                 <!-- 镜像详情 -->

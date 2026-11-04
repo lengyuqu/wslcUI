@@ -115,8 +115,10 @@ public sealed partial class TerminalWindow : Window
                 });
             };
 
-            // 窗口尺寸 → Terminal.Resize → PTY.Resize（真终端跟随窗口）
-            View.SizeChanged += OnViewSizeChanged;
+            // 视口尺寸 → Terminal.Resize → PTY.Resize（真终端跟随窗口）。
+            // 必须监听 ScrollViewer 而不是 TerminalView：后者的高度由内容
+            // （rows × cellHeight）决定，窗口变高时它不会跟着变，rows 会永远停在初始值。
+            OutputScroller.SizeChanged += OnViewportSizeChanged;
         }
         catch (Exception ex)
         {
@@ -141,13 +143,16 @@ public sealed partial class TerminalWindow : Window
         }
     }
 
-    private void OnViewSizeChanged(object sender, SizeChangedEventArgs e)
+    private void OnViewportSizeChanged(object sender, SizeChangedEventArgs e)
     {
         if (_terminal is null || _pty is null) return;
         if (!EnsureCellMetrics()) return;
 
-        var cols = Math.Max(20, (int)(e.NewSize.Width / _cellWidth));
-        var rows = Math.Max(5, (int)(e.NewSize.Height / _cellHeight));
+        // ScrollViewer 的 1px 边框不属于可视内容。
+        var width = Math.Max(0, e.NewSize.Width - 2);
+        var height = Math.Max(0, e.NewSize.Height - 2);
+        var cols = Math.Max(20, (int)(width / _cellWidth));
+        var rows = Math.Max(5, (int)(height / _cellHeight));
         if (cols == _terminal.Cols && rows == _terminal.Rows) return;
 
         _terminal.Resize(cols, rows);

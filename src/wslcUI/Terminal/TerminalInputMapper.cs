@@ -61,9 +61,11 @@ internal static class TerminalInputMapper
         var alt = mods.HasFlag(VirtualKeyModifiers.Menu);
         var shift = mods.HasFlag(VirtualKeyModifiers.Shift);
 
-        // Ctrl+字母 → C0 控制码（Ctrl+C=\x03、Ctrl+D=\x04、Ctrl+L=\x0c …）
-        if (ctrl && key is >= VirtualKey.A and <= VirtualKey.Z)
-            return WithAltPrefix(((char)(key - VirtualKey.A + 1)).ToString(), alt);
+        // Ctrl+字母 → C0 控制码（Ctrl+C=\x03、Ctrl+D=\x04、Ctrl+L=\x0c …）。
+        // Ctrl+Alt 在多数欧洲布局上是 AltGr，不能当 Ctrl 处理：否则 AltGr+E
+        // 会先发 \x05，CharacterReceived 又发 €，shell 收到乱码。
+        if (ctrl && !alt && key is >= VirtualKey.A and <= VirtualKey.Z)
+            return ((char)(key - VirtualKey.A + 1)).ToString();
 
         // 特殊键 → GenerateKeyInput（Shift/Ctrl 组合由库编码，Alt 由我们前置 ESC）
         if (Special.TryGetValue(key, out var xkey))
@@ -77,8 +79,9 @@ internal static class TerminalInputMapper
         }
 
         // Alt+字母 → ESC + 小写字母（Alt 直接改写字母键时 CharacterReceived
-        // 不触发，需在此拦截；小写是 xterm 惯例）
-        if (alt && key is >= VirtualKey.A and <= VirtualKey.Z)
+        // 不触发，需在此拦截；小写是 xterm 惯例）。Ctrl+Alt 是 AltGr，
+        // 留给 CharacterReceived 输出实际字符。
+        if (alt && !ctrl && key is >= VirtualKey.A and <= VirtualKey.Z)
             return "\x1b" + (char)('a' + (key - VirtualKey.A));
 
         return null; // 普通可打印键（字母/数字/空格/标点）：CharacterReceived 路径

@@ -57,6 +57,7 @@ public sealed partial class StatsSamplingViewModel : ObservableObject
     private readonly Dictionary<string, List<double>> _memHistory = new(StringComparer.Ordinal);
     private DispatcherQueueTimer? _sampler;
     private bool _samplingStarted; // 首帧立即出点，不留 3 秒空白
+    private bool _sampleInFlight;  // 采样慢于 3 秒时不叠起第二个 wslc 进程
 
     /// <summary>当前要画的容器名（由壳在选中项变化时设置）。</summary>
     private string _target = "";
@@ -127,7 +128,8 @@ public sealed partial class StatsSamplingViewModel : ObservableObject
 
     private async Task SampleOnceAsync()
     {
-        if (!IsSampling) return;
+        if (!IsSampling || _sampleInFlight) return;
+        _sampleInFlight = true;
         try
         {
             var snapshot = await _client.GetStatsSnapshotAsync(CancellationToken.None);
@@ -146,6 +148,10 @@ public sealed partial class StatsSamplingViewModel : ObservableObject
             // 采样是后台行为，失败不该反复弹 InfoBar：报一次 + 自动停采样。
             ErrorRaised?.Invoke(this, ex);
             Stop();
+        }
+        finally
+        {
+            _sampleInFlight = false;
         }
     }
 

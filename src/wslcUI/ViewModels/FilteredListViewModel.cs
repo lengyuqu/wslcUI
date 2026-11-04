@@ -185,6 +185,7 @@ public abstract partial class FilteredListViewModel<T> : ObservableObject where 
         "Mem" => "内存",
         "MemPercent" => "内存%",
         "NetIo" => "网络 I/O",
+        "BlockIo" => "块 I/O",
         "Pids" => "PID",
         _ => column,
     };

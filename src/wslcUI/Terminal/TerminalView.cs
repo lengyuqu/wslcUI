@@ -208,10 +208,17 @@ public sealed class TerminalView : Panel
     private void RenderRow(TextBlock tb, BufferLine? line)
     {
         if (line is null) return;
+        // 行池复用 TextBlock：高亮范围必须每次重建，否则会叠加到上一帧。
+        tb.TextHighlighters.Clear();
 
         // 连续同属性 cell 合并为一个 run（同色整行是常态，合并后 run 数接近 1）
         var run = new Run { Text = "", Foreground = DefaultFgBrush };
         var pending = new System.Text.StringBuilder();
+        // Run 在 WinUI 没有 Background 属性：背景色只能通过 TextBlock 的
+        // TextHighlighter（字符区间）绘制。
+        var highlights = new List<(int Start, int Length, Brush Background)>();
+        Brush? runBackground = null;
+        var offset = 0;
         int curFg = ColorCode.DefaultFg, curBg = ColorCode.DefaultBg, curExt = 0;
 
         void Flush()
@@ -219,6 +226,9 @@ public sealed class TerminalView : Panel
             if (pending.Length == 0) return;
             run.Text = pending.ToString();
             tb.Inlines.Add(run);
+            if (runBackground is not null)
+                highlights.Add((offset, pending.Length, runBackground));
+            offset += pending.Length;
             pending.Clear();
         }
 
@@ -235,9 +245,14 @@ public sealed class TerminalView : Panel
             string emit;
             if (cell.CodePoint == 0)
             {
-                if (prevWide) continue;
+                if (prevWide)
+                {
+                    // 宽字符的续格：跳过，并且**必须**清掉标志 ——
+                    // 否则同一行后续所有空白格（同样是 CodePoint==0）都会被吞掉。
+                    prevWide = false;
+                    continue;
+                }
                 emit = " ";
-                prevWide = false;
             }
             else
             {
@@ -250,22 +265,39 @@ public sealed class TerminalView : Panel
             {
                 Flush();
                 curFg = a.Fg; curBg = a.Bg; curExt = a.Extended;
-                var fg = a.Fg;
-                var bg = a.Bg;
-                // inverse：交换前景/背景
-                if ((a.Extended & (int)AttributeFlags.Inverse) != 0)
-                    (fg, bg) = (bg, fg);
+
+                var inverse = (a.Extended & (int)AttributeFlags.Inverse) != 0;
+                var fgCode = inverse ? a.Bg : a.Fg;
+                var bgCode = inverse ? a.Fg : a.Bg;
+
+                // inverse：把原来的背景当文字、原来的前景当底色。
+                // 默认色（256/257）单独映射到主题前景/终端底色，不能落进调色板索引
+                // （否则 ESC[7m 的默认背景 257 会被当成调色板索引 1 = 暗红）。
+                var fg = inverse
+                    ? (ColorCode.IsDefaultColor(fgCode) ? InverseTextBrush : BrushFor(fgCode, foreground: true))
+                    : BrushFor(fgCode, foreground: true);
+                runBackground = ColorCode.IsDefaultColor(bgCode)
+                    ? (inverse ? DefaultFgBrush : null)
+                    : BrushFor(bgCode, foreground: false);
+
                 run = new Run
                 {
-                    Foreground = BrushFor(fg, foreground: true),
+                    Foreground = fg,
                     FontWeight = (a.Extended & (int)AttributeFlags.Bold) != 0
                         ? Microsoft.UI.Text.FontWeights.Bold
-                        : default,
+                        : Microsoft.UI.Text.FontWeights.Normal,
                 };
             }
             pending.Append(emit);
         }
         Flush();
+
+        foreach (var (start, length, background) in highlights)
+        {
+            var highlighter = new TextHighlighter { Background = background };
+            highlighter.Ranges.Add(new TextRange { StartIndex = start, Length = length });
+            tb.TextHighlighters.Add(highlighter);
+        }
     }
 
     // Wcwidth 是 XTerm.NET 的传递依赖（同一作者维护，与解释器的宽度判定一致）。
@@ -309,10 +341,25 @@ public sealed class TerminalView : Panel
     private static Brush DefaultFgBrush =>
         (Brush)Application.Current.Resources["TextFillColorPrimaryBrush"];
 
+    /// <summary>
+    /// 反显时默认色的文字画笔：取与主题前景相反的明暗，保证「主题前景当底色」时仍可读。
+    /// 不能用 LogPaneBg（它在 ThemeDictionaries 里，代码索引器不保证能取到）。
+    /// </summary>
+    private static Brush InverseTextBrush
+    {
+        get
+        {
+            var color = (DefaultFgBrush as SolidColorBrush)?.Color ?? Microsoft.UI.Colors.White;
+            var luminance = (0.299 * color.R + 0.587 * color.G + 0.114 * color.B) / 255;
+            return new SolidColorBrush(luminance > 0.5
+                ? Microsoft.UI.Colors.Black
+                : Microsoft.UI.Colors.White);
+        }
+    }
+
     private static Brush BrushFor(int code, bool foreground)
     {
-        // 默认色（256/257）：用主题前景，深浅色主题下都可见
-        if (ColorCode.IsDefault(code, foreground)) return DefaultFgBrush;
+        if (ColorCode.IsDefaultColor(code)) return DefaultFgBrush;
 
         // 真彩色：直接构造（R 在高位——实测 0x0A141E 对应 rgb(10,20,30)）
         if (code >= ColorCode.TrueColorBase)
@@ -378,5 +425,5 @@ internal static class ColorCode
     public const int DefaultBg = 257;
     public const int TrueColorBase = 0x1000000;
 
-    public static bool IsDefault(int code, bool fg) => code == (fg ? DefaultFg : DefaultBg);
+    public static bool IsDefaultColor(int code) => code is DefaultFg or DefaultBg;
 }

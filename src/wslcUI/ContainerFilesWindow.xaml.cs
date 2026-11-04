@@ -48,6 +48,7 @@ public sealed partial class ContainerFilesWindow : Window
 
         // Window 没有 Loaded 事件，用 Activated（并在首次触发后解绑）
         this.Activated += ContainerFilesWindow_Activated;
+        this.Closed += (_, _) => ViewModel.Dispose();
     }
 
     private async void ContainerFilesWindow_Activated(object sender, WindowActivatedEventArgs e)
@@ -100,6 +101,10 @@ public sealed partial class ContainerFilesWindow : Window
     /// <summary>上传到**当前目录**：wslc 的 cp 不能指定目标文件名（见 ViewModel 注释）。</summary>
     private async void Upload_Click(object sender, RoutedEventArgs e)
     {
+        // 上传不是 RelayCommand（要等文件选择器），必须自己防重入：
+        // 第二次点击会 BeginOp 取消第一次，留下半批文件和一条“已取消”错误。
+        if (ViewModel.IsBusy) return;
+
         var picker = new FileOpenPicker();
         InitializeWithWindow.Initialize(picker, Hwnd);
         picker.ViewMode = PickerViewMode.List;

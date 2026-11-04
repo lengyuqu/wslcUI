@@ -12,10 +12,11 @@
     <!-- 镜像页。可见性由自身绑定决定，MainWindow 只负责摆放。 -->
     <Grid Visibility="{x:Bind conv:BoolConverters.ToVisibility(ViewModel.IsImagesPage), Mode=OneWay}">
         <Grid.RowDefinitions>
-            <RowDefinition Height="Auto" />
-            <RowDefinition Height="Auto" />
-            <RowDefinition Height="Auto" />
-            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />   <!-- 0 搜索 / 拉取 -->
+            <RowDefinition Height="Auto" />   <!-- 1 登录 / 打标签 / 推送 -->
+            <RowDefinition Height="Auto" />   <!-- 2 推送输出 -->
+            <RowDefinition Height="Auto" />   <!-- 3 表头 -->
+            <RowDefinition Height="*" />      <!-- 4 列表 / 空态 -->
         </Grid.RowDefinitions>
 
         <Grid Grid.Row="0" Padding="12,8" ColumnSpacing="8">
@@ -71,14 +72,14 @@
                      Text="{x:Bind ViewModel.ImagesPage.TagTarget, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
             <Button Grid.Column="6" Content="打标签" MinWidth="86"
                     Command="{x:Bind ViewModel.ImagesPage.TagImageCommand}"
-                    IsEnabled="{x:Bind ViewModel.ImagesPage.HasSelected, Mode=OneWay}" />
+                    IsEnabled="{x:Bind ViewModel.ImagesPage.CanTag, Mode=OneWay}" />
             <StackPanel Grid.Column="7" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
                 <TextBlock FontSize="12" VerticalAlignment="Center"
                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                            Text="{x:Bind ViewModel.ImagesPage.RegistryStatusText, Mode=OneWay}" />
                 <Button Content="推送选中镜像" Style="{StaticResource AccentButtonStyle}"
                         Command="{x:Bind ViewModel.ImagesPage.PushImageCommand}"
-                        IsEnabled="{x:Bind ViewModel.ImagesPage.HasSelected, Mode=OneWay}" />
+                        IsEnabled="{x:Bind ViewModel.ImagesPage.CanPush, Mode=OneWay}" />
             </StackPanel>
         </Grid>
 
@@ -108,7 +109,7 @@
                        Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
         </Grid>
 
-        <ListView Grid.Row="2" Margin="12,0"
+        <ListView Grid.Row="4" Margin="12,0"
                   ItemsSource="{x:Bind ViewModel.ImagesPage.Items, Mode=OneWay}"
                   SelectedItem="{x:Bind ViewModel.ImagesPage.SelectedItem, Mode=TwoWay}"
                   SelectionMode="Single" Padding="0">
