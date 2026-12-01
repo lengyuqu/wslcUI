@@ -16,6 +16,10 @@
     <Version>1.3.0</Version>
 
     <ApplicationManifest>app.manifest</ApplicationManifest>
+    <!-- 嵌入 PE 资源的 exe 图标（资源管理器 / 桌面快捷方式 / 启动失败弹窗都用它）。
+         unpackaged 应用没有包清单图标可声明，只能靠这个。
+         图标由 scripts/make-icon.py 生成，多尺寸帧写在同一个 .ico 里。 -->
+    <ApplicationIcon>Assets\wslcUI.ico</ApplicationIcon>
     <Platforms>x64;arm64</Platforms>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
@@ -49,6 +53,14 @@
     <!-- XTerm.NET 的传递依赖，这里显式引用：渲染层用 wcwidth 判定
          CJK 等双宽字符，跳过其在 cell 缓冲中的续格（见 TerminalView.RenderRow）。 -->
     <PackageReference Include="Wcwidth" Version="3.0.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- ApplicationIcon 只影响 PE 里的图标资源，不会把 .ico 复制到输出目录；
+         而 MainWindow 要调 AppWindow.SetIcon 设任务栏/Alt-Tab 图标，得能读到文件。
+         png 供标题栏 IconSource 用。 -->
+    <Content Include="Assets\wslcUI.ico" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="Assets\wslcUI-256.png" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
   <ItemGroup>

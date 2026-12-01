@@ -2,6 +2,7 @@ using System.ComponentModel;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media.Imaging;
 using WinRT.Interop;
 using wslcUI.Models;
 using wslcUI.Services;
@@ -28,6 +29,24 @@ public sealed partial class MainWindow : Window
         // 1280x900：够放下 220px 导航 + 340px 详情栏后主列表仍有两列可用宽度；
         // 1100x860 在 1440p 上显得局促，概览页四张卡会被压扁。
         this.AppWindow.Resize(new Windows.Graphics.SizeInt32(1280, 900));
+        // 任务栏 / Alt-Tab / 任务管理器里的图标。
+        // unpackaged 应用没有包标识，ms-appx:/// 之外的相对路径也不认，必须给绝对路径；
+        // 文件由 csproj 的 Content 项复制到输出目录（ApplicationIcon 只嵌进 PE，不落盘）。
+        var iconPath = Path.Combine(AppContext.BaseDirectory, "Assets", "wslcUI.ico");
+        if (File.Exists(iconPath))
+        {
+            this.AppWindow.SetIcon(iconPath);
+            // 标题栏左侧的小图标：TitleBar 是自绘的，系统不会替你画，得显式给 IconSource。
+            // 用 file URI 而不是 ms-appx:/// —— unpackaged 下前者不依赖包身份解析。
+            var pngPath = Path.Combine(AppContext.BaseDirectory, "Assets", "wslcUI-256.png");
+            if (File.Exists(pngPath))
+            {
+                AppTitleBar.IconSource = new ImageIconSource
+                {
+                    ImageSource = new BitmapImage(new Uri(pngPath)),
+                };
+            }
+        }
         // NavigationView 的 pane 在窗口初始化阶段会被算成收起（compact），
         // 显式展开一次，避免首次启动只有一条图标带。
         NavView.IsPaneOpen = true;

@@ -103,6 +103,25 @@ Windows 原生 UI 的 **WSL 容器（wslc）图形管理器**。本质 = 给 `ws
 v1.0.0 之后攒了 14 个 commit 的所有二进制，`FileVersion` 全是 `1.0.0.0`，
 **无法从版本号区分**。别再把版本号靠 tag 单独表达了。
 
+### 应用图标（2026-12-01）
+
+三处生效，缺一不可：
+
+| 位置 | 实现 | 说明 |
+|---|---|---|
+| exe 文件本体 | csproj `<ApplicationIcon>Assets\wslcUI.ico</ApplicationIcon>` | 嵌进 PE 资源；资源管理器 / 桌面快捷方式 / 崩溃弹窗都用它 |
+| 任务栏 / Alt-Tab | `MainWindow` 构造里 `AppWindow.SetIcon(<绝对路径>)` | **只认绝对路径**（`AppContext.BaseDirectory` 拼）；`ms-appx:///` 与相对路径在 unpackaged 下不生效，失败是静默的 |
+| 标题栏左侧 | `AppTitleBar.IconSource = new ImageIconSource { ImageSource = new BitmapImage(...) }` | TitleBar 是自绘控件，系统不会替你画图标，不设就是空白 |
+
+- 图标由 **`scripts/make-icon.py`**（Pillow）生成：**改图标改脚本重跑**，不要手工拿 png 转 ico。
+- 产物 `src/wslcUI/Assets/wslcUI.ico` 含 16/24/32/48/64/128/256 共 7 帧，**每帧独立 PNG 数据**（手写 ICO 容器，不是把 256 缩水 7 次）；`wslcUI-256.png` 供标题栏用。
+- 图形是**变宽度描边的 W**：两端最粗（读作鲸尾鳍）、中段收细（尾柄）。W 同时是 Windows 和 WSL 的首字母。
+- **全尺寸同一个形状，不做分级降级** —— 这正是选它而不是写实鲸鱼的理由：W 在 16px 依然完整可读，写实鲸鱼缩到 16px 只剩一个白点。`stroke_radii()` 对小尺寸有绝对像素保底（`1.05/size`），改参数时别把中段调细到 16px 断裂。
+- ⚠️ 已试过并否决的方案，**别再走回头路**：①「容器箱 + `>_`」——32px 以下框内符号糊成白线；②完整鲸鱼剪影 + W 负空间 —— 小尺寸不可辨，形态调了 9 轮仍偏"海豹"，且尾鳍一加大就顶到画布边；③W 两端各加一片鳍叶 —— 叶片与笔画圆头叠加成"疙瘩"。
+- csproj 里的 `<Content Include="Assets\...">` 负责把文件复制到输出目录。`ApplicationIcon` **只嵌 PE、不落盘**，漏了 `Content` 则 `SetIcon` 找不到文件、静默退回默认图标（构建期完全不报错）。
+- ⚠️ `BitmapImage` 在 **`Microsoft.UI.Xaml.Media.Imaging`**，不在 `Microsoft.UI.Xaml.Media`。写错报 `CS0246`，并连锁触发 `WMC9999 / WMC0909 / WMC1111 / WMC0001`（「Unknown type 'ContainersView'」等一串）—— **那是 C# 没编过导致程序集没产出的假象，别去追 XAML**。
+- 验证手段：`ExtractIconExW(exe, -1, ...)` 返回图标组数 > 0（PE 内嵌）；任务栏与标题栏只能肉眼确认，`AppWindow.SetIcon` 失败不会有任何提示。
+
 ## 4. 架构速览
 
 四层（详见 `docs/ARCHITECTURE.md`）：
@@ -171,9 +190,13 @@ v1.0.0 之后攒了 14 个 commit 的所有二进制，`FileVersion` 全是 `1.0
 
 **WinUI 3 无内置 DataGrid**：数据列表统一用 `ListView` + `DataTemplate` + 内嵌 `Grid`，**表头行和项模板必须使用同一套 `ColumnDefinition` 集合**（例如容器页 7 列 `1.3* / 1.6* / 100 / 1.1* / 92 / 92 / *` = 名称 / 镜像 / 状态 / 端口 / 卷 / CPU / 创建），列才能对齐。本项目刻意不引 CommunityToolkit DataGrid 避免重包与版本耦合。
 
-### `MainWindow.xaml` 25 处 kv 行布局（关键修复记录）
+### 详情面板 kv 行布局（`Views/DetailPaneView.xaml`，26 处）
 
-`<Grid Style="{StaticResource KvRowStyle}">` 内部需要 `<Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>` + 左侧 TextBlock `Grid.Column="0"` + 右侧 TextBlock（`HorizontalAlignment="Right"`）`Grid.Column="1"`。Style **不能**通过 `Setter` 给 `Grid` 注入 `ColumnDefinitions`，必须每处显式。**2026-08-28 落地时一次性 Python 注入**：25 个 Grid 全部补齐列定义 + 两列标签，跑 `dotnet build` 0 错误 0 警告。
+`<Grid Style="{StaticResource KvRowStyle}">` 内部需要 `<Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>` + 左侧 TextBlock `Grid.Column="0"` + 右侧值 TextBlock（`HorizontalAlignment="Right"`）**必须同时写 `Grid.Column="1"`**。Style **不能**通过 `Setter` 给 `Grid` 注入 `ColumnDefinitions`，必须每处显式。
+
+- **2026-08-28 首次落地**：`MainWindow.xaml` 里 25 个 Grid 一次性 Python 注入，两边列号都补齐，build 0 错 0 警。
+- **⚠️ 2026-10-27 视图拆分时回归**：XAML 被重写进 `Views/DetailPaneView.xaml`，只保留了列定义和左列 `Grid.Column="0"`，**值那侧的 `Grid.Column="1"` 全丢**。值默认落 column 0（`Width="Auto"`），该列被值自身撑宽后 `HorizontalAlignment="Right"` 无处可移 → 标签与值在同一格里叠印（「镜像mysql:8.4.13」「状态原文Exited (0) 28 minutes ago」）。**26 行里只有 2 行还是对的，其余 24 行全坏**，对应 GitHub issue #2「详情面板显示BUG」。
+- 教训：这类「一次性注入的隐式约定」拆文件时最容易丢，且编译期零警告。**改完详情面板 XAML 必须真跑一次 GUI 抽查一行是否重叠**，不能让 build 通过就收工。
 
 ### `ViewModel.Theme` → `Root.RequestedTheme` + 持久化
 
