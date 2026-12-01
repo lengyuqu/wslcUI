@@ -83,6 +83,15 @@ Windows 原生 UI 的 **WSL 容器（wslc）图形管理器**。本质 = 给 `ws
   真机 verify 经 `InternalsVisibleTo` 直调 `WslcCli` / `PseudoConsole` 走真实代码路径，而非逻辑副本。
 - 这两个工具都只依赖 `dotnet`，不需要开 VS——**改完 `WslcCli` 的解析器务必补跑 verify**，
   它是唯一能验证真实 wslc 输出列格式的关卡（单测夹具是人抓的快照，会随 wslc 版本过期）。
+- **GUI 改动的自动化验证**（本机 WinR9 实测可行）：`python -m pip install pywinauto` 后用
+  `Application(backend='uia').connect(handle=<hwnd>)` 接上窗口，`descendants(control_type='ListItem')`
+  取导航项/列表行，调 `.select()` 走 SelectionItemPattern 完成选中，再 `ImageGrab.grab(bbox=...)` 截图。
+  UIA 返回的 `rectangle()` 是**物理像素**，截图前先 `shcore.SetProcessDpiAwareness(2)`。
+- ⚠️ **别用 `SetCursorPos` + `mouse_event` 模拟点击**：本机 GameViewer（向日葵串流）常驻会接管光标，
+  `SetCursorPos(97,277)` 之后 `GetCursorPos()` 读回的是 (756,1255) —— 点击会落到别的窗口上，
+  看起来像"代码没生效"。键盘/UIA 不受影响。窗口被别的程序盖住时用
+  `SetWindowPos(hwnd, HWND(-1), …, SWP_NOMOVE|SWP_NOSIZE)` 置顶，`-1` 必须包成 `wt.HWND(-1)`，
+  否则 64 位下被截断、调用静默失败。
 
 ### 版本号（1.2.0 起）
 
@@ -195,7 +204,8 @@ v1.0.0 之后攒了 14 个 commit 的所有二进制，`FileVersion` 全是 `1.0
 `<Grid Style="{StaticResource KvRowStyle}">` 内部需要 `<Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>` + 左侧 TextBlock `Grid.Column="0"` + 右侧值 TextBlock（`HorizontalAlignment="Right"`）**必须同时写 `Grid.Column="1"`**。Style **不能**通过 `Setter` 给 `Grid` 注入 `ColumnDefinitions`，必须每处显式。
 
 - **2026-08-28 首次落地**：`MainWindow.xaml` 里 25 个 Grid 一次性 Python 注入，两边列号都补齐，build 0 错 0 警。
-- **⚠️ 2026-10-27 视图拆分时回归**：XAML 被重写进 `Views/DetailPaneView.xaml`，只保留了列定义和左列 `Grid.Column="0"`，**值那侧的 `Grid.Column="1"` 全丢**。值默认落 column 0（`Width="Auto"`），该列被值自身撑宽后 `HorizontalAlignment="Right"` 无处可移 → 标签与值在同一格里叠印（「镜像mysql:8.4.13」「状态原文Exited (0) 28 minutes ago」）。**26 行里只有 2 行还是对的，其余 24 行全坏**，对应 GitHub issue #2「详情面板显示BUG」。
+- **⚠️ 2026-10-27 视图拆分时回归**：XAML 被重写进 `Views/DetailPaneView.xaml`，只保留了列定义和左列 `Grid.Column="0"`，**值那侧的 `Grid.Column="1"` 全丢**。值默认落 column 0（`Width="Auto"`），该列被值自身撑宽后 `HorizontalAlignment="Right"` 无处可移 → 标签与值在同一格里叠印（「镜像mysql:8.4.13」「状态原文Exited (0) 28 minutes ago」）。**26 行全坏**，对应 GitHub issue #2「详情面板显示BUG」。
+- **2026-12-01 已修**：26 行全部补回 `Grid.Column="1"`（脚本按块匹配、倒序插入），复查 26/26 通过。同时修掉**同一处视图里另一类缺陷**：镜像 / 网络 / 卷 / 统计四页的空状态块**根本没写 `Visibility`**，一直挂在详情下方（表现为"已选中却提示未选择 XX"）。空状态必须写 `conv:BoolConverters.InvertToVisibility(ViewModel.XxxPage.HasSelected)`，容器页原本就是对的，这四页是漏抄。
 - 教训：这类「一次性注入的隐式约定」拆文件时最容易丢，且编译期零警告。**改完详情面板 XAML 必须真跑一次 GUI 抽查一行是否重叠**，不能让 build 通过就收工。
 
 ### `ViewModel.Theme` → `Root.RequestedTheme` + 持久化

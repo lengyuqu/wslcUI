@@ -81,7 +81,7 @@
                                     <ColumnDefinition Width="*" />
                                 </Grid.ColumnDefinitions>
                                 <TextBlock Grid.Column="0" Text="镜像" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                                <TextBlock HorizontalAlignment="Right" TextTrimming="CharacterEllipsis"
+                                <TextBlock Grid.Column="1" HorizontalAlignment="Right" TextTrimming="CharacterEllipsis"
                                            Text="{x:Bind ViewModel.SelectedContainer.Image, Mode=OneWay}" />
                             </Grid>
                             <Grid Style="{StaticResource KvRowStyle}">
@@ -90,7 +90,7 @@
                                     <ColumnDefinition Width="*" />
                                 </Grid.ColumnDefinitions>
                                 <TextBlock Grid.Column="0" Text="端口" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                                <TextBlock HorizontalAlignment="Right" FontFamily="Consolas" FontSize="12" TextTrimming="CharacterEllipsis"
+                                <TextBlock Grid.Column="1" HorizontalAlignment="Right" FontFamily="Consolas" FontSize="12" TextTrimming="CharacterEllipsis"
                                            Text="{x:Bind ViewModel.SelectedContainer.Ports, Mode=OneWay}" />
                             </Grid>
                             <Grid Style="{StaticResource KvRowStyle}">
@@ -99,7 +99,7 @@
                                     <ColumnDefinition Width="*" />
                                 </Grid.ColumnDefinitions>
                                 <TextBlock Grid.Column="0" Text="创建" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                                <TextBlock HorizontalAlignment="Right"
+                                <TextBlock Grid.Column="1" HorizontalAlignment="Right"
                                            Text="{x:Bind ViewModel.SelectedContainer.CreatedAt, Mode=OneWay}" />
                             </Grid>
                             <Grid Style="{StaticResource KvRowStyle}">
@@ -108,7 +108,7 @@
                                     <ColumnDefinition Width="*" />
                                 </Grid.ColumnDefinitions>
                                 <TextBlock Grid.Column="0" Text="容器 ID" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                                <TextBlock HorizontalAlignment="Right" FontFamily="Consolas" FontSize="12"
+                                <TextBlock Grid.Column="1" HorizontalAlignment="Right" FontFamily="Consolas" FontSize="12"
                                            Text="{x:Bind ViewModel.SelectedContainer.Id, Mode=OneWay}" />
                             </Grid>
                             <Grid Style="{StaticResource KvRowStyle}">
@@ -117,7 +117,7 @@
                                     <ColumnDefinition Width="*" />
                                 </Grid.ColumnDefinitions>
                                 <TextBlock Grid.Column="0" Text="状态原文" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                                <TextBlock HorizontalAlignment="Right" FontFamily="Consolas" FontSize="12"
+                                <TextBlock Grid.Column="1" HorizontalAlignment="Right" FontFamily="Consolas" FontSize="12"
                                            Text="{x:Bind ViewModel.SelectedContainer.Status, Mode=OneWay}" />
                             </Grid>
                         </StackPanel>
@@ -133,7 +133,7 @@
                                     <ColumnDefinition Width="*" />
                                 </Grid.ColumnDefinitions>
                                 <TextBlock Grid.Column="0" Text="CPU" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                                <TextBlock HorizontalAlignment="Right" FontFamily="Consolas" FontSize="12"
+                                <TextBlock Grid.Column="1" HorizontalAlignment="Right" FontFamily="Consolas" FontSize="12"
                                            Text="{x:Bind ViewModel.SelectedContainer.Cpu, Mode=OneWay}" />
                             </Grid>
                             <Grid Style="{StaticResource KvRowStyle}">
@@ -142,7 +142,7 @@
                                     <ColumnDefinition Width="*" />
                                 </Grid.ColumnDefinitions>
                                 <TextBlock Grid.Column="0" Text="内存" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                                <TextBlock HorizontalAlignment="Right" FontFamily="Consolas" FontSize="12"
+                                <TextBlock Grid.Column="1" HorizontalAlignment="Right" FontFamily="Consolas" FontSize="12"
                                            Text="{x:Bind ViewModel.SelectedContainer.Mem, Mode=OneWay}" />
                             </Grid>
                             <Grid Style="{StaticResource KvRowStyle}">
@@ -151,7 +151,7 @@
                                     <ColumnDefinition Width="*" />
                                 </Grid.ColumnDefinitions>
                                 <TextBlock Grid.Column="0" Text="内存百分比" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                                <TextBlock HorizontalAlignment="Right" FontFamily="Consolas" FontSize="12"
+                                <TextBlock Grid.Column="1" HorizontalAlignment="Right" FontFamily="Consolas" FontSize="12"
                                            Text="{x:Bind ViewModel.SelectedContainer.MemPercent, Mode=OneWay}" />
                             </Grid>
                             <Grid Style="{StaticResource KvRowStyle}">
@@ -160,7 +160,7 @@
                                     <ColumnDefinition Width="*" />
                                 </Grid.ColumnDefinitions>
                                 <TextBlock Grid.Column="0" Text="网络 I/O" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                                <TextBlock HorizontalAlignment="Right" FontFamily="Consolas" FontSize="12"
+                                <TextBlock Grid.Column="1" HorizontalAlignment="Right" FontFamily="Consolas" FontSize="12"
                                            Text="{x:Bind ViewModel.SelectedContainer.NetIo, Mode=OneWay}" />
                             </Grid>
                             <Grid Style="{StaticResource KvRowStyle}">
@@ -169,7 +169,7 @@
                                     <ColumnDefinition Width="*" />
                                 </Grid.ColumnDefinitions>
                                 <TextBlock Grid.Column="0" Text="PID" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                                <TextBlock HorizontalAlignment="Right" FontFamily="Consolas" FontSize="12"
+                                <TextBlock Grid.Column="1" HorizontalAlignment="Right" FontFamily="Consolas" FontSize="12"
                                            Text="{x:Bind ViewModel.SelectedContainer.Pids, Mode=OneWay}" />
                             </Grid>
                         </StackPanel>
@@ -201,7 +201,7 @@
                                             <ColumnDefinition Width="Auto" />
                                             <ColumnDefinition Width="*" />
                                         </Grid.ColumnDefinitions>
-                                        <TextBlock HorizontalAlignment="Right"
+                                        <TextBlock Grid.Column="1" HorizontalAlignment="Right"
                                                    FontFamily="Consolas" FontSize="12"
                                                    TextTrimming="CharacterEllipsis"
                                                    Text="{x:Bind Display, Mode=OneTime}" />
@@ -281,7 +281,7 @@
                                     <ColumnDefinition Width="*" />
                                 </Grid.ColumnDefinitions>
                                 <TextBlock Grid.Column="0" Text="仓库" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                                <TextBlock HorizontalAlignment="Right"
+                                <TextBlock Grid.Column="1" HorizontalAlignment="Right"
                                            Text="{x:Bind ViewModel.ImagesPage.SelectedItem.Repository, Mode=OneWay}" />
                             </Grid>
                             <Grid Style="{StaticResource KvRowStyle}">
@@ -290,7 +290,7 @@
                                     <ColumnDefinition Width="*" />
                                 </Grid.ColumnDefinitions>
                                 <TextBlock Grid.Column="0" Text="标签" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                                <TextBlock HorizontalAlignment="Right"
+                                <TextBlock Grid.Column="1" HorizontalAlignment="Right"
                                            Text="{x:Bind ViewModel.ImagesPage.SelectedItem.Tag, Mode=OneWay}" />
                             </Grid>
                             <Grid Style="{StaticResource KvRowStyle}">
@@ -299,7 +299,7 @@
                                     <ColumnDefinition Width="*" />
                                 </Grid.ColumnDefinitions>
                                 <TextBlock Grid.Column="0" Text="大小" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                                <TextBlock HorizontalAlignment="Right" FontFamily="Consolas" FontSize="12"
+                                <TextBlock Grid.Column="1" HorizontalAlignment="Right" FontFamily="Consolas" FontSize="12"
                                            Text="{x:Bind ViewModel.ImagesPage.SelectedItem.Size, Mode=OneWay}" />
                             </Grid>
                             <Grid Style="{StaticResource KvRowStyle}">
@@ -308,7 +308,7 @@
                                     <ColumnDefinition Width="*" />
                                 </Grid.ColumnDefinitions>
                                 <TextBlock Grid.Column="0" Text="摘要" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                                <TextBlock HorizontalAlignment="Right" FontFamily="Consolas" FontSize="12" TextTrimming="CharacterEllipsis"
+                                <TextBlock Grid.Column="1" HorizontalAlignment="Right" FontFamily="Consolas" FontSize="12" TextTrimming="CharacterEllipsis"
                                            Text="{x:Bind ViewModel.ImagesPage.SelectedItem.DigestDisplay, Mode=OneWay}" />
                             </Grid>
                             <Grid Style="{StaticResource KvRowStyle}">
@@ -317,7 +317,7 @@
                                     <ColumnDefinition Width="*" />
                                 </Grid.ColumnDefinitions>
                                 <TextBlock Grid.Column="0" Text="镜像 ID" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                                <TextBlock HorizontalAlignment="Right" FontFamily="Consolas" FontSize="12"
+                                <TextBlock Grid.Column="1" HorizontalAlignment="Right" FontFamily="Consolas" FontSize="12"
                                            Text="{x:Bind ViewModel.ImagesPage.SelectedItem.Id, Mode=OneWay}" />
                             </Grid>
                         </StackPanel>
@@ -326,7 +326,8 @@
                                 IsEnabled="{x:Bind ViewModel.ImagesPage.CanAct, Mode=OneWay}"
                                 Foreground="{ThemeResource SystemFillColorCriticalBrush}" />
                     </StackPanel>
-                    <StackPanel Padding="16,14" Spacing="8">
+                    <StackPanel Padding="16,14" Spacing="8"
+                                Visibility="{x:Bind conv:BoolConverters.InvertToVisibility(ViewModel.ImagesPage.HasSelected), Mode=OneWay}">
                         <TextBlock Text="未选择镜像" FontSize="14"
                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                         <TextBlock Text="选中一个镜像后，这里显示标签、摘要与删除操作。"
@@ -350,7 +351,7 @@
                                     <ColumnDefinition Width="*" />
                                 </Grid.ColumnDefinitions>
                                 <TextBlock Grid.Column="0" Text="驱动" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                                <TextBlock HorizontalAlignment="Right"
+                                <TextBlock Grid.Column="1" HorizontalAlignment="Right"
                                            Text="{x:Bind ViewModel.NetworkPage.SelectedItem.Driver, Mode=OneWay}" />
                             </Grid>
                             <Grid Style="{StaticResource KvRowStyle}">
@@ -359,7 +360,7 @@
                                     <ColumnDefinition Width="*" />
                                 </Grid.ColumnDefinitions>
                                 <TextBlock Grid.Column="0" Text="作用域" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                                <TextBlock HorizontalAlignment="Right"
+                                <TextBlock Grid.Column="1" HorizontalAlignment="Right"
                                            Text="{x:Bind ViewModel.NetworkPage.SelectedItem.Scope, Mode=OneWay}" />
                             </Grid>
                         </StackPanel>
@@ -368,7 +369,8 @@
                                 IsEnabled="{x:Bind ViewModel.NetworkPage.CanAct, Mode=OneWay}"
                                 Foreground="{ThemeResource SystemFillColorCriticalBrush}" />
                     </StackPanel>
-                    <StackPanel Padding="16,14" Spacing="8">
+                    <StackPanel Padding="16,14" Spacing="8"
+                                Visibility="{x:Bind conv:BoolConverters.InvertToVisibility(ViewModel.NetworkPage.HasSelected), Mode=OneWay}">
                         <TextBlock Text="未选择网络" FontSize="14"
                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                         <TextBlock Text="选中一个网络后，这里显示驱动、作用域与删除操作。"
@@ -392,7 +394,7 @@
                                     <ColumnDefinition Width="*" />
                                 </Grid.ColumnDefinitions>
                                 <TextBlock Grid.Column="0" Text="驱动" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                                <TextBlock HorizontalAlignment="Right"
+                                <TextBlock Grid.Column="1" HorizontalAlignment="Right"
                                            Text="{x:Bind ViewModel.VolumePage.SelectedItem.Driver, Mode=OneWay}" />
                             </Grid>
                             <Grid Style="{StaticResource KvRowStyle}">
@@ -401,7 +403,7 @@
                                     <ColumnDefinition Width="*" />
                                 </Grid.ColumnDefinitions>
                                 <TextBlock Grid.Column="0" Text="挂载点" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                                <TextBlock HorizontalAlignment="Right" FontFamily="Consolas" FontSize="12" TextTrimming="CharacterEllipsis"
+                                <TextBlock Grid.Column="1" HorizontalAlignment="Right" FontFamily="Consolas" FontSize="12" TextTrimming="CharacterEllipsis"
                                            Text="{x:Bind ViewModel.VolumePage.SelectedItem.Mountpoint, Mode=OneWay}" />
                             </Grid>
                         </StackPanel>
@@ -436,7 +438,8 @@
                                 IsEnabled="{x:Bind ViewModel.VolumePage.CanAct, Mode=OneWay}"
                                 Foreground="{ThemeResource SystemFillColorCriticalBrush}" />
                     </StackPanel>
-                    <StackPanel Padding="16,14" Spacing="8">
+                    <StackPanel Padding="16,14" Spacing="8"
+                                Visibility="{x:Bind conv:BoolConverters.InvertToVisibility(ViewModel.VolumePage.HasSelected), Mode=OneWay}">
                         <TextBlock Text="未选择卷" FontSize="14"
                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                         <TextBlock Text="选中一个卷后，这里显示挂载点与删除操作。"
@@ -496,7 +499,7 @@
                                     <ColumnDefinition Width="*" />
                                 </Grid.ColumnDefinitions>
                                 <TextBlock Grid.Column="0" Text="CPU" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                                <TextBlock HorizontalAlignment="Right" FontFamily="Consolas" FontSize="12"
+                                <TextBlock Grid.Column="1" HorizontalAlignment="Right" FontFamily="Consolas" FontSize="12"
                                            Text="{x:Bind ViewModel.StatsPage.SelectedItem.Cpu, Mode=OneWay}" />
                             </Grid>
                             <Grid Style="{StaticResource KvRowStyle}">
@@ -505,7 +508,7 @@
                                     <ColumnDefinition Width="*" />
                                 </Grid.ColumnDefinitions>
                                 <TextBlock Grid.Column="0" Text="内存 / 限制" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                                <TextBlock HorizontalAlignment="Right" FontFamily="Consolas" FontSize="12" TextTrimming="CharacterEllipsis"
+                                <TextBlock Grid.Column="1" HorizontalAlignment="Right" FontFamily="Consolas" FontSize="12" TextTrimming="CharacterEllipsis"
                                            Text="{x:Bind ViewModel.StatsPage.SelectedItem.Mem, Mode=OneWay}" />
                             </Grid>
                             <Grid Style="{StaticResource KvRowStyle}">
@@ -514,7 +517,7 @@
                                     <ColumnDefinition Width="*" />
                                 </Grid.ColumnDefinitions>
                                 <TextBlock Grid.Column="0" Text="内存百分比" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                                <TextBlock HorizontalAlignment="Right" FontFamily="Consolas" FontSize="12"
+                                <TextBlock Grid.Column="1" HorizontalAlignment="Right" FontFamily="Consolas" FontSize="12"
                                            Text="{x:Bind ViewModel.StatsPage.SelectedItem.MemPercent, Mode=OneWay}" />
                             </Grid>
                             <Grid Style="{StaticResource KvRowStyle}">
@@ -523,7 +526,7 @@
                                     <ColumnDefinition Width="*" />
                                 </Grid.ColumnDefinitions>
                                 <TextBlock Grid.Column="0" Text="网络 I/O" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                                <TextBlock HorizontalAlignment="Right" FontFamily="Consolas" FontSize="12" TextTrimming="CharacterEllipsis"
+                                <TextBlock Grid.Column="1" HorizontalAlignment="Right" FontFamily="Consolas" FontSize="12" TextTrimming="CharacterEllipsis"
                                            Text="{x:Bind ViewModel.StatsPage.SelectedItem.NetIo, Mode=OneWay}" />
                             </Grid>
                             <Grid Style="{StaticResource KvRowStyle}">
@@ -532,7 +535,7 @@
                                     <ColumnDefinition Width="*" />
                                 </Grid.ColumnDefinitions>
                                 <TextBlock Grid.Column="0" Text="块 I/O" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                                <TextBlock HorizontalAlignment="Right" FontFamily="Consolas" FontSize="12" TextTrimming="CharacterEllipsis"
+                                <TextBlock Grid.Column="1" HorizontalAlignment="Right" FontFamily="Consolas" FontSize="12" TextTrimming="CharacterEllipsis"
                                            Text="{x:Bind ViewModel.StatsPage.SelectedItem.BlockIo, Mode=OneWay}" />
                             </Grid>
                             <Grid Style="{StaticResource KvRowStyle}">
@@ -541,14 +544,15 @@
                                     <ColumnDefinition Width="*" />
                                 </Grid.ColumnDefinitions>
                                 <TextBlock Grid.Column="0" Text="PID" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                                <TextBlock HorizontalAlignment="Right" FontFamily="Consolas" FontSize="12"
+                                <TextBlock Grid.Column="1" HorizontalAlignment="Right" FontFamily="Consolas" FontSize="12"
                                            Text="{x:Bind ViewModel.StatsPage.SelectedItem.Pids, Mode=OneWay}" />
                             </Grid>
                         </StackPanel>
                         <Button Content="去容器页看该容器" HorizontalAlignment="Stretch" Margin="0,12,0,0"
                                 Command="{x:Bind ViewModel.NavigateCommand}" CommandParameter="Containers" />
                     </StackPanel>
-                    <StackPanel Padding="16,14" Spacing="8">
+                    <StackPanel Padding="16,14" Spacing="8"
+                                Visibility="{x:Bind conv:BoolConverters.InvertToVisibility(ViewModel.StatsPage.HasSelected), Mode=OneWay}">
                         <TextBlock Text="未选择容器" FontSize="14"
                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                         <TextBlock Text="选中一行快照后，这里显示该容器的完整资源占用。"
