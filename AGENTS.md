@@ -131,6 +131,37 @@ v1.0.0 之后攒了 14 个 commit 的所有二进制，`FileVersion` 全是 `1.0
 - ⚠️ `BitmapImage` 在 **`Microsoft.UI.Xaml.Media.Imaging`**，不在 `Microsoft.UI.Xaml.Media`。写错报 `CS0246`，并连锁触发 `WMC9999 / WMC0909 / WMC1111 / WMC0001`（「Unknown type 'ContainersView'」等一串）—— **那是 C# 没编过导致程序集没产出的假象，别去追 XAML**。
 - 验证手段：`ExtractIconExW(exe, -1, ...)` 返回图标组数 > 0（PE 内嵌）；任务栏与标题栏只能肉眼确认，`AppWindow.SetIcon` 失败不会有任何提示。
 
+### 安装包（Inno Setup 7，2026-12-01）
+
+```bash
+bash scripts/build-installer.sh     # 产物 bin/installer/wslcUI-<版本>-setup.exe（约 62 MB）
+```
+
+脚本三步走，顺序不能变：**自包含 publish → 补 5 个 XBF/PRI → ISCC 编译**。
+中间那步是因为 `dotnet publish` 不产出 WinUI 的 XAML 资源（见第 3 节），漏了会安装成功但一启动就找不到资源。
+
+- 脚本 `installer/wslcUI.iss`，版本号**从发布目录 exe 的 VersionInfo 读**（`GetVersionNumbersString`），
+  不在 iss 里重复写死，避免和 csproj 漂移。
+- 安装到 `{autopf}` + `PrivilegesRequired=lowest` → 实际是 `%LOCALAPPDATA%\Programs\wslcUI`，**不弹 UAC**。
+  容器管理不需要管理员权限，没必要提权。
+- `AppId` 是固定 GUID，**一旦发布不能再改** —— 它决定升级时是覆盖旧版还是并排装出第二份。
+- `[Files]` 里排除 `*.pdb,*.xml`：自包含产物 236 MB，去掉调试符号才压到 62 MB。
+- 卸载保留 `%LOCALAPPDATA%\wslcUI\settings.json`（用户主题偏好），只删 `{app}`。
+
+**踩过的坑**：
+
+- ⚠️ 别在 bash 里给 iscc 传 `/DPublishDir=...`：MSYS 会把以 `/` 开头的参数当路径转换改写成 `D:\...`，
+  iscc 于是报 `You may not specify more than one script filename`。iss 里的默认值已指向 `..\bin\publish\inno`，不传即可。
+- ⚠️ 从 csproj 提取版本号不能用 `s:.*<Version>\(.*\)</Version>.*`：csproj 的**注释里就有一个
+  `<Version>X.Y.Z</Version>` 示例**，正则会先抓到它、产出名为 `wslcUI-X.Y.Z-setup.exe` 的包。
+  必须限定字符集 `[0-9][0-9.]*`。
+- ⚠️ Inno 7 把 `GetFileVersion` 改名为 `GetVersionNumbersString`，旧名仍能用但会告警。
+- ⚠️ 测试时**别用 `Stop-Process -Force` 强杀** wslcUI 再卸载：强杀不走 `Closed` 事件，
+  `WslcSdkClient.Dispose` 没执行 → `vmmemwslcUI` 会话残留并占着 DLL 句柄 → 卸载删不干净目录。
+  真实用户从「应用和功能」卸载时，`CloseApplications=yes` 会走正常关闭流程，不会有这问题。
+
+**未做**：代码签名。所以 SmartScreen 会提示「未知发布者」——MSIX 自签名也解决不了，只能买 OV/EV 证书。
+
 ## 4. 架构速览
 
 四层（详见 `docs/ARCHITECTURE.md`）：

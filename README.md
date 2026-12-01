@@ -63,11 +63,19 @@ wslc 3.0.x GA 公告点名的社区项目里有两个同构 GUI 客户端。逐�
 
 ## 下载即用（预编译包）
 
-到 [Releases](https://github.com/lengyuqu/wslcUI/releases) 下载 `wslcUI-v1.0.0-win-x64.zip`，
-解压到任意目录后双击 `wslcUI.exe` —— **不需要安装 .NET 运行时，也不需要安装 Windows App SDK 运行时**
-（自包含发布：.NET 10 与 Windows App SDK 2.4 都随包分发；解压后约 235 MB，zip 约 88 MB）。
+到 [Releases](https://github.com/lengyuqu/wslcUI/releases) 下载，两种形态任选：
+
+| 形态 | 大小 | 说明 |
+|---|---|---|
+| `wslcUI-<版本>-setup.exe` | 约 62 MB | **安装版**：双击安装，自动建开始菜单与桌面快捷方式（带图标），可从「应用和功能」卸载。装到 `%LOCALAPPDATA%\Programs\wslcUI`，**不弹 UAC** |
+| `wslcUI-v<版本>-win-x64.zip` | 约 88 MB | **绿色版**：解压到任意目录双击 `wslcUI.exe`，快捷方式需自己建 |
+
+两者都**不需要安装 .NET 运行时，也不需要安装 Windows App SDK 运行时**
+（自包含发布：.NET 10 与 Windows App SDK 2.4 都随包分发；解压后约 235 MB）。
 
 唯一前置：**WSL2 + `wslc` ≥ 2.9.9**（推荐 3.0.4），见下方「环境前置」第 3 条。
+
+> ⚠️ 安装包**未做代码签名**，Windows SmartScreen 会提示「未知发布者」，点「更多信息 → 仍要运行」即可。
 
 自己构建自包含包：
 
@@ -81,6 +89,12 @@ dotnet publish src/wslcUI/wslcUI.csproj -p:Platform=x64 -c Release -r win-x64 \
 `src/wslcUI/bin/x64/Release/net10.0-windows10.0.26100.0/win-x64/` 补齐后才能运行；
 且自包含部署下**不能**调用 Windows App SDK bootstrapper（详见 [AGENTS.md](AGENTS.md) 第 3 节——
 两者都会导致启动即崩）。
+
+自己构建安装包（需要 [Inno Setup 7](https://jrsoftware.org/isinfo.php)，`scoop install inno-setup`）：
+
+```bash
+bash scripts/build-installer.sh     # 产物：bin/installer/wslcUI-<版本>-setup.exe
+```
 
 ## 环境前置
 
