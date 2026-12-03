@@ -262,3 +262,12 @@ wslcUI/
 ```
 
 > `bin/`、`obj/`、`.vs/`、`.workbuddy/`（本地 AI 状态）与构建产物均已在 `.gitignore` 中排除。
+
+## 开源协议
+
+[MIT](LICENSE) © 2026 lengyuqu
+
+可自由使用、修改、商用、再分发，只需保留版权声明与本许可声明；软件按「现状」提供，不含任何担保。
+
+第三方依赖各自遵循其原有许可：Windows App SDK / CommunityToolkit.Mvvm / Microsoft.WSL.Containers（MIT）、
+XTerm.NET（MIT）、Wcwidth（MIT）。

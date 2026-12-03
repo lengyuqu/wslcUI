@@ -15,6 +15,12 @@
          ProductVersion 还会自动追加 SourceRevisionId（commit hash）便于溯源。 -->
     <Version>1.4.0</Version>
 
+    <!-- 开源协议：MIT，正文见仓库根目录 LICENSE。
+         用 PackageLicenseExpression 而不是 PackageLicenseFile，工具链（NuGet / SBOM）
+         无需额外打包许可证文件即可读出协议标识。 -->
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <Copyright>Copyright (c) 2026 lengyuqu</Copyright>
+
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <!-- 嵌入 PE 资源的 exe 图标（资源管理器 / 桌面快捷方式 / 启动失败弹窗都用它）。
          unpackaged 应用没有包清单图标可声明，只能靠这个。

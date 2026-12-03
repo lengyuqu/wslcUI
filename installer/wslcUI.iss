@@ -63,6 +63,10 @@ SolidCompression=yes
 WizardStyle=modern
 ShowLanguageDialog=auto
 
+; 安装向导展示 MIT 协议（仓库根目录 LICENSE）。不想让用户多点一次，
+; 删掉这一行即可 —— MIT 不强制展示，但分发时附协议更稳妥。
+LicenseFile=..\LICENSE
+
 ; 升级时提示关闭正在运行的实例（Restart Manager）
 CloseApplications=yes
 RestartApplications=no
