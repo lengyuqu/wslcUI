@@ -10,8 +10,10 @@ using System.Threading.Tasks;
 using Microsoft.WSL.Containers;
 using wslcUI.Models;
 
-// Disambiguate the SDK's ImageInfo from wslcUI.Models.ImageInfo.
+// Disambiguate the SDK's ImageInfo / NetworkInfo from wslcUI.Models.*
+// (SDK 3.1.0 added Microsoft.WSL.Containers.NetworkInfo; 3.0.x had only ImageInfo).
 using UiImageInfo = wslcUI.Models.ImageInfo;
+using UiNetworkInfo = wslcUI.Models.NetworkInfo;
 
 namespace wslcUI.Services;
 
@@ -258,7 +260,7 @@ public sealed class WslcSdkClient : IWslcClient, IDisposable
         WslcCli.GetStatsSnapshotAsync(ct);
 
     // ---- networks (no SDK projection → CLI bridge, see WslcCli.cs) ----
-    public Task<IReadOnlyList<NetworkInfo>> ListNetworksAsync(CancellationToken ct = default) =>
+    public Task<IReadOnlyList<UiNetworkInfo>> ListNetworksAsync(CancellationToken ct = default) =>
         WslcCli.ListNetworksAsync(ct);
     public Task CreateNetworkAsync(string name, CancellationToken ct = default) =>
         WslcCli.CreateNetworkAsync(name, ct);
