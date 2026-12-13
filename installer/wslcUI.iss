@@ -18,7 +18,10 @@
 
 #define AppName "wslcUI"
 #define AppExe "wslcUI.exe"
-; GetVersionNumbersString 返回四段（1.3.0.0），安装包文件名只留三段（1.3.0）
+; ⚠️ 本文件不含任何版本常量 —— 发版**只改 `src/wslcUI/wslcUI.csproj` 的 `<Version>`**，
+;    tag `vX.Y.Z` ↔ csproj 对齐即可，安装包文件名与 VersionInfo 自动跟随（已实测：
+;    csproj 1.4.1 → 产出 `wslcUI-1.4.1-setup.exe`，其 FileVersion=1.4.1.0 / ProductVersion=1.4.1）。
+; GetVersionNumbersString 返回四段（X.Y.Z.0），安装包文件名只留三段（X.Y.Z）
 #define FullVersion GetVersionNumbersString(PublishDir + "\wslcUI.exe")
 #define AppVersion Copy(FullVersion, 1, RPos(".", FullVersion) - 1)
 #define AppPublisher "yuqu"
