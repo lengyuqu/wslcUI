@@ -66,7 +66,8 @@ public interface IWslcClient
     Task<IReadOnlyList<NetworkInfo>> ListNetworksAsync(CancellationToken ct = default);
 
     /// <summary>Creates a network by name (CLI bridge: `wslc network create`).</summary>
-    Task CreateNetworkAsync(string name, CancellationToken ct = default);
+    /// <param name="labels">可选标签（每条 <c>KEY=VALUE</c>），对应重复的 <c>-l</c> 参数；null/空则不带。</param>
+    Task CreateNetworkAsync(string name, IEnumerable<string>? labels = null, CancellationToken ct = default);
 
     /// <summary>Removes a network by name (CLI bridge: `wslc network remove`).</summary>
     Task RemoveNetworkAsync(string name, CancellationToken ct = default);
@@ -75,7 +76,8 @@ public interface IWslcClient
     Task<IReadOnlyList<VolumeInfo>> ListVolumesAsync(CancellationToken ct = default);
 
     /// <summary>Creates a volume by name (CLI bridge: `wslc volume create`).</summary>
-    Task CreateVolumeAsync(string name, CancellationToken ct = default);
+    /// <param name="labels">可选标签（每条 <c>KEY=VALUE</c>），对应重复的 <c>-l</c> 参数；null/空则不带。</param>
+    Task CreateVolumeAsync(string name, IEnumerable<string>? labels = null, CancellationToken ct = default);
 
     /// <summary>Removes a volume by name (CLI bridge: `wslc volume remove`).</summary>
     Task RemoveVolumeAsync(string name, CancellationToken ct = default);

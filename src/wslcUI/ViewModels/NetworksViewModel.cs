@@ -31,7 +31,16 @@ public sealed partial class NetworksViewModel : FilteredListViewModel<NetworkInf
     /// <summary>请求按统一规则报错。</summary>
     public event EventHandler<Exception>? ErrorRaised;
 
+    /// <summary>请求弹提示条（Warning / Informational，非错误）。</summary>
+    public event EventHandler<(string Message, Microsoft.UI.Xaml.Controls.InfoBarSeverity Severity)>? NotifyRequested;
+
     [ObservableProperty] public partial string NewNetworkName { get; set; } = "";
+
+    /// <summary>
+    /// 新网络标签输入（每行 KEY=VALUE，可留空）。经 <see cref="LabelParser"/> 校验后
+    /// 以重复 <c>-l</c> 传给 wslc（能力吸收自 wslstack 的卷/网络 labels）。
+    /// </summary>
+    [ObservableProperty] public partial string NewNetworkLabels { get; set; } = "";
 
     [ObservableProperty] public partial bool CanAct { get; set; }
     [ObservableProperty] public partial bool CanCreate { get; set; }
@@ -94,6 +103,14 @@ public sealed partial class NetworksViewModel : FilteredListViewModel<NetworkInf
         var name = NewNetworkName.Trim();
         if (string.IsNullOrWhiteSpace(name)) return;
 
+        // 标签在发起命令前整体校验：格式错误直接给提示条，不发半残的命令。
+        var (labels, labelError) = LabelParser.Parse(NewNetworkLabels);
+        if (labelError is not null)
+        {
+            NotifyRequested?.Invoke(this, (labelError, Microsoft.UI.Xaml.Controls.InfoBarSeverity.Warning));
+            return;
+        }
+
         _cts?.Cancel();
         _cts = new CancellationTokenSource();
         IsWorking = true;
@@ -101,11 +118,12 @@ public sealed partial class NetworksViewModel : FilteredListViewModel<NetworkInf
         StatusRequested?.Invoke(this, $"创建网络 {name} …");
         try
         {
-            await _client.CreateNetworkAsync(name, _cts.Token);
+            await _client.CreateNetworkAsync(name, labels, _cts.Token);
             NewNetworkName = "";
+            NewNetworkLabels = "";
             await _res.RefreshNetworksAsync();
             Refresh();
-            StatusRequested?.Invoke(this, $"网络 {name} 已创建");
+            StatusRequested?.Invoke(this, labels.Count > 0 ? $"网络 {name} 已创建（{labels.Count} 个标签）" : $"网络 {name} 已创建");
             Succeeded?.Invoke(this, EventArgs.Empty);
         }
         catch (Exception ex)

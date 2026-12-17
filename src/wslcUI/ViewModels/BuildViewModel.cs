@@ -47,7 +47,12 @@ public sealed partial class BuildViewModel : ObservableObject
 
     [ObservableProperty] public partial bool HasBuildOutput { get; set; }
     [ObservableProperty] public partial bool CanBuild { get; set; }
-    [ObservableProperty] public partial bool IsBuilding { get; set; }
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanCancel))]
+    public partial bool IsBuilding { get; set; }
+
+    /// <summary>构建进行中时显示「取消」。</summary>
+    public bool CanCancel => IsBuilding;
 
     // 构建自己的取消链：与主刷新互不干扰（同主 VM 的 BeginOp 语义）。
     private CancellationTokenSource? _cts;
@@ -116,4 +121,12 @@ public sealed partial class BuildViewModel : ObservableObject
             BusyChanged?.Invoke(this, false);
         }
     }
+
+    /// <summary>
+    /// 取消进行中的构建（能力吸收自 wslstack 的任务取消）：取消令牌会让
+    /// <see cref="WslcCli"/> 杀掉整个 wslc 进程树。取消以「操作已取消」提示呈现，
+    /// 不当错误上报（<see cref="MainViewModel.ShowError"/> 已区分）。
+    /// </summary>
+    [RelayCommand]
+    private void CancelBuild() => _cts?.Cancel();
 }

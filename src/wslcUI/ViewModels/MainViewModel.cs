@@ -505,6 +505,12 @@ public partial class MainViewModel : ObservableObject, IDisposable, IResourceAcc
         NetworkPage.StatusRequested += (_, text) => Status = text;
         NetworkPage.Succeeded += (_, _) => IsInfoBarOpen = false;
         NetworkPage.ErrorRaised += (_, ex) => ShowError(ex);
+        NetworkPage.NotifyRequested += (_, e) =>
+        {
+            InfoMessage = e.Message;
+            InfoSeverity = e.Severity;
+            IsInfoBarOpen = true;
+        };
 
         // 卷页子 VM：比网络页多一条反向挂载映射（UsedBy），算法在纯函数里。
         VolumePage = new VolumesViewModel(this, client, dialogs);
@@ -512,6 +518,12 @@ public partial class MainViewModel : ObservableObject, IDisposable, IResourceAcc
         VolumePage.StatusRequested += (_, text) => Status = text;
         VolumePage.Succeeded += (_, _) => IsInfoBarOpen = false;
         VolumePage.ErrorRaised += (_, ex) => ShowError(ex);
+        VolumePage.NotifyRequested += (_, e) =>
+        {
+            InfoMessage = e.Message;
+            InfoSeverity = e.Severity;
+            IsInfoBarOpen = true;
+        };
 
         // 镜像页子 VM：六条命令横跨「进」（pull）与「出」（tag / push / login / logout）。
         ImagesPage = new ImagesViewModel(this, client, dialogs);
@@ -964,6 +976,8 @@ public partial class MainViewModel : ObservableObject, IDisposable, IResourceAcc
             msg = WslcCli.TranslateCliError(inner.Message) ?? inner.Message;
             severity = InfoBarSeverity.Error;
             Status = "错误";
+            // InfoBar 会被用户随手关掉，文件里留一份原始错误便于事后排查。
+            AppLog.Warn($"操作失败：{msg}", ex);
         }
 
         InfoMessage = msg;
@@ -1321,7 +1335,11 @@ public partial class MainViewModel : ObservableObject, IDisposable, IResourceAcc
     /// 重算概览页计数卡与 CPU 汇总。纯内存计算、不起子进程，
     /// 所以主刷新、stats 快照、进页时都可以随时调。
     /// </summary>
-    private void UpdateDashboardSummary()
+    /// <summary>
+    /// 概览页计数卡重算。公开给外壳的事件驱动自动刷新用：列表在后台被事件刷新后，
+    /// 概览卡也要跟上，而不必重新起一个 <c>wslc system info</c> 子进程。
+    /// </summary>
+    public void UpdateDashboardSummary()
     {
         DashboardRunningText = Containers.Count(c => c.IsRunning).ToString(CultureInfo.InvariantCulture);
         DashboardContainerTotalText = Containers.Count.ToString(CultureInfo.InvariantCulture);

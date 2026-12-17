@@ -436,11 +436,25 @@ internal static class WslcCli
         return exit == 0 ? ParseNetworkList(stdout) : throw CliFailed("wslc network ls", exit, stderr);
     }
 
-    public static async Task CreateNetworkAsync(string name, CancellationToken ct)
+    public static async Task CreateNetworkAsync(string name, IEnumerable<string>? labels, CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(name))
             throw new ArgumentException("网络名称不能为空。", nameof(name));
-        var (exit, _, stderr) = await RunAsync(new[] { "network", "create", name }, ct).ConfigureAwait(false);
+        var args = new List<string> { "network", "create", name };
+        // -l 可重复：每条标签一个 -l KEY=VALUE（wslc 3.x network create --help 实测）。
+        // 两次 Add 而非 AddRange(["-l", l])：集合表达式指向非可变接口会触发 CsWinRT1032。
+        if (labels is not null)
+        {
+            foreach (var l in labels)
+            {
+                if (!string.IsNullOrWhiteSpace(l))
+                {
+                    args.Add("-l");
+                    args.Add(l);
+                }
+            }
+        }
+        var (exit, _, stderr) = await RunAsync([.. args], ct).ConfigureAwait(false);
         if (exit != 0)
             throw new InvalidOperationException($"wslc network create 失败: {stderr.Trim()}");
     }
@@ -461,11 +475,25 @@ internal static class WslcCli
         return exit == 0 ? ParseVolumeListJson(stdout) : throw CliFailed("wslc volume ls", exit, stderr);
     }
 
-    public static async Task CreateVolumeAsync(string name, CancellationToken ct)
+    public static async Task CreateVolumeAsync(string name, IEnumerable<string>? labels, CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(name))
             throw new ArgumentException("卷名称不能为空。", nameof(name));
-        var (exit, _, stderr) = await RunAsync(new[] { "volume", "create", name }, ct).ConfigureAwait(false);
+        var args = new List<string> { "volume", "create", name };
+        // -l 可重复：每条标签一个 -l KEY=VALUE（wslc 3.x volume create --help 实测）。
+        // 两次 Add 而非 AddRange(["-l", l])：集合表达式指向非可变接口会触发 CsWinRT1032。
+        if (labels is not null)
+        {
+            foreach (var l in labels)
+            {
+                if (!string.IsNullOrWhiteSpace(l))
+                {
+                    args.Add("-l");
+                    args.Add(l);
+                }
+            }
+        }
+        var (exit, _, stderr) = await RunAsync([.. args], ct).ConfigureAwait(false);
         if (exit != 0)
             throw new InvalidOperationException($"wslc volume create 失败: {stderr.Trim()}");
     }

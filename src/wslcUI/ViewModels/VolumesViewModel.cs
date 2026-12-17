@@ -32,7 +32,16 @@ public sealed partial class VolumesViewModel : FilteredListViewModel<VolumeInfo>
     /// <summary>请求按统一规则报错。</summary>
     public event EventHandler<Exception>? ErrorRaised;
 
+    /// <summary>请求弹提示条（Warning / Informational，非错误）。</summary>
+    public event EventHandler<(string Message, Microsoft.UI.Xaml.Controls.InfoBarSeverity Severity)>? NotifyRequested;
+
     [ObservableProperty] public partial string NewVolumeName { get; set; } = "";
+
+    /// <summary>
+    /// 新卷标签输入（每行 KEY=VALUE，可留空）。经 <see cref="LabelParser"/> 校验后
+    /// 以重复 <c>-l</c> 传给 wslc（能力吸收自 wslstack 的卷/网络 labels）。
+    /// </summary>
+    [ObservableProperty] public partial string NewVolumeLabels { get; set; } = "";
 
     [ObservableProperty] public partial bool CanAct { get; set; }
     [ObservableProperty] public partial bool CanCreate { get; set; }
@@ -141,6 +150,14 @@ public sealed partial class VolumesViewModel : FilteredListViewModel<VolumeInfo>
         var name = NewVolumeName.Trim();
         if (string.IsNullOrWhiteSpace(name)) return;
 
+        // 标签在发起命令前整体校验：格式错误直接给提示条，不发半残的命令。
+        var (labels, labelError) = LabelParser.Parse(NewVolumeLabels);
+        if (labelError is not null)
+        {
+            NotifyRequested?.Invoke(this, (labelError, Microsoft.UI.Xaml.Controls.InfoBarSeverity.Warning));
+            return;
+        }
+
         _cts?.Cancel();
         _cts = new CancellationTokenSource();
         IsWorking = true;
@@ -148,11 +165,12 @@ public sealed partial class VolumesViewModel : FilteredListViewModel<VolumeInfo>
         StatusRequested?.Invoke(this, $"创建卷 {name} …");
         try
         {
-            await _client.CreateVolumeAsync(name, _cts.Token);
+            await _client.CreateVolumeAsync(name, labels, _cts.Token);
             NewVolumeName = "";
+            NewVolumeLabels = "";
             await _res.RefreshVolumesAsync();
             Refresh();
-            StatusRequested?.Invoke(this, $"卷 {name} 已创建");
+            StatusRequested?.Invoke(this, labels.Count > 0 ? $"卷 {name} 已创建（{labels.Count} 个标签）" : $"卷 {name} 已创建");
             Succeeded?.Invoke(this, EventArgs.Empty);
         }
         catch (Exception ex)

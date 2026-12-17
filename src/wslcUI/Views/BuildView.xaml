@@ -22,6 +22,7 @@
                 <ColumnDefinition Width="300" />
                 <ColumnDefinition Width="Auto" />
                 <ColumnDefinition Width="200" />
+                <ColumnDefinition Width="Auto" />
                 <ColumnDefinition Width="*" />
                 <ColumnDefinition Width="Auto" />
             </Grid.ColumnDefinitions>
@@ -32,7 +33,11 @@
             <Button Grid.Column="2" Content="浏览" Command="{x:Bind ViewModel.Build.PickBuildContextCommand}" />
             <TextBox Grid.Column="3" PlaceholderText="标签 (如 myimage:latest)" VerticalAlignment="Center"
                      Text="{x:Bind ViewModel.Build.BuildTag, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
-            <Button Grid.Column="5" Content="开始构建" Style="{StaticResource AccentButtonStyle}"
+            <!-- 取消（吸收自 wslstack）：构建进行中才出现；取消会杀掉 wslc 进程树。 -->
+            <Button Grid.Column="4" Content="取消" VerticalAlignment="Center"
+                    Command="{x:Bind ViewModel.Build.CancelBuildCommand}"
+                    Visibility="{x:Bind conv:BoolConverters.ToVisibility(ViewModel.Build.CanCancel), Mode=OneWay}" />
+            <Button Grid.Column="6" Content="开始构建" Style="{StaticResource AccentButtonStyle}"
                     Command="{x:Bind ViewModel.Build.BuildImageCommand}"
                     IsEnabled="{x:Bind ViewModel.Build.CanBuild, Mode=OneWay}" />
         </Grid>

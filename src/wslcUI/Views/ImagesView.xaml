@@ -15,8 +15,9 @@
             <RowDefinition Height="Auto" />   <!-- 0 搜索 / 拉取 -->
             <RowDefinition Height="Auto" />   <!-- 1 登录 / 打标签 / 推送 -->
             <RowDefinition Height="Auto" />   <!-- 2 推送输出 -->
-            <RowDefinition Height="Auto" />   <!-- 3 表头 -->
-            <RowDefinition Height="*" />      <!-- 4 列表 / 空态 -->
+            <RowDefinition Height="Auto" />   <!-- 3 批量操作条（仅多选模式） -->
+            <RowDefinition Height="Auto" />   <!-- 4 表头 -->
+            <RowDefinition Height="*" />      <!-- 5 列表 / 空态 -->
         </Grid.RowDefinitions>
 
         <Grid Grid.Row="0" Padding="12,8" ColumnSpacing="8">
@@ -24,6 +25,7 @@
                 <ColumnDefinition Width="Auto" />
                 <ColumnDefinition Width="220" />
                 <ColumnDefinition Width="240" />
+                <ColumnDefinition Width="Auto" />
                 <ColumnDefinition Width="Auto" />
                 <ColumnDefinition Width="*" />
                 <ColumnDefinition Width="Auto" />
@@ -37,11 +39,17 @@
             <Button Grid.Column="3" Content="拉取" Style="{StaticResource AccentButtonStyle}"
                     Command="{x:Bind ViewModel.ImagesPage.PullCommand}"
                     IsEnabled="{x:Bind ViewModel.ImagesPage.CanPull, Mode=OneWay}" />
-            <StackPanel Grid.Column="5" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+            <!-- 取消（吸收自 wslstack）：拉取/推送进行中才出现；取消会杀掉 wslc 进程树。 -->
+            <Button Grid.Column="4" Content="取消" VerticalAlignment="Center"
+                    Command="{x:Bind ViewModel.ImagesPage.CancelWorkCommand}"
+                    Visibility="{x:Bind conv:BoolConverters.ToVisibility(ViewModel.ImagesPage.CanCancel), Mode=OneWay}" />
+            <StackPanel Grid.Column="6" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
                 <TextBlock FontSize="12" VerticalAlignment="Center"
                            Foreground="{ThemeResource TextFillColorSecondaryBrush}">
                     <Run Text="排序 " /><Run Text="{x:Bind ViewModel.ImagesPage.SortSummary, Mode=OneWay}" />
                 </TextBlock>
+                <Button Content="多选" Click="ToggleSelectMode_Click"
+                        Visibility="{x:Bind conv:BoolConverters.InvertToVisibility(ViewModel.ImagesPage.IsSelectMode), Mode=OneWay}" />
                 <Button Content="刷新" Command="{x:Bind ViewModel.RefreshCommand}" />
             </StackPanel>
         </Grid>
@@ -90,7 +98,32 @@
                        MaxHeight="72" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
         </StackPanel>
 
-        <Grid Grid.Row="3" Padding="8,6" Margin="12,0"
+        <!-- 批量操作条：仅多选模式可见（交互对齐容器页 Select 模式，能力吸收自 wslstack）。 -->
+        <Grid Grid.Row="3" Padding="12,6"
+              Background="{ThemeResource SystemFillColorNeutralBackgroundBrush}"
+              ColumnSpacing="8"
+              Visibility="{x:Bind conv:BoolConverters.ToVisibility(ViewModel.ImagesPage.IsSelectMode), Mode=OneWay}">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <Button Grid.Column="0" Content="退出多选" Click="ToggleSelectMode_Click" />
+            <TextBlock Grid.Column="1" VerticalAlignment="Center" FontSize="12.5">
+                <Run Text="已选 " /><Run Text="{x:Bind ViewModel.ImagesPage.SelectedCountText, Mode=OneWay}" /><Run Text=" 项" />
+            </TextBlock>
+            <Button Grid.Column="2" Content="全选本页" Click="SelectAllVisible_Click"
+                    IsEnabled="{x:Bind ViewModel.ImagesPage.IsSelectMode, Mode=OneWay}" />
+            <Button Grid.Column="3" Content="清除选择" Click="ClearSelection_Click"
+                    IsEnabled="{x:Bind ViewModel.ImagesPage.IsSelectMode, Mode=OneWay}" />
+            <Button Grid.Column="4" Content="删除选中镜像" Style="{StaticResource AccentButtonStyle}"
+                    Command="{x:Bind ViewModel.ImagesPage.BatchDeleteImagesCommand}"
+                    IsEnabled="{x:Bind ViewModel.ImagesPage.CanBatchDelete, Mode=OneWay}" />
+        </Grid>
+
+        <Grid Grid.Row="4" Padding="8,6" Margin="12,0"
               BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="0,0,0,1">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="1.5*" />
@@ -109,10 +142,14 @@
                        Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
         </Grid>
 
-        <ListView Grid.Row="4" Margin="12,0"
+        <!-- SelectionMode 由多选开关切换（与容器页同一套路）：Single 时行为与从前
+             完全一致（详情/推送/打标签靠 SelectedItem 单选），Multiple 时用于批量删除。
+             切换放在 SelectionChanged 回调里做，避免双向绑定互相触发。 -->
+        <ListView x:Name="ImagesList" Grid.Row="5" Margin="12,0"
                   ItemsSource="{x:Bind ViewModel.ImagesPage.Items, Mode=OneWay}"
                   SelectedItem="{x:Bind ViewModel.ImagesPage.SelectedItem, Mode=TwoWay}"
-                  SelectionMode="Single" Padding="0">
+                  SelectionMode="Single" Padding="0"
+                  SelectionChanged="ImagesList_SelectionChanged">
             <ListView.ItemContainerStyle>
                 <Style TargetType="ListViewItem">
                     <Setter Property="HorizontalContentAlignment" Value="Stretch" />
@@ -143,7 +180,7 @@
             </ListView.ItemTemplate>
         </ListView>
 
-        <StackPanel Grid.Row="4" Spacing="8" HorizontalAlignment="Center" VerticalAlignment="Center"
+        <StackPanel Grid.Row="5" Spacing="8" HorizontalAlignment="Center" VerticalAlignment="Center"
                     Visibility="{x:Bind conv:BoolConverters.InvertToVisibility(ViewModel.ImagesPage.HasItems), Mode=OneWay}">
             <StackPanel Visibility="{x:Bind conv:BoolConverters.InvertToVisibility(ViewModel.ImagesPage.IsSearching), Mode=OneWay}">
                 <TextBlock Text="本地还没有镜像" FontSize="14" FontWeight="SemiBold" HorizontalAlignment="Center"

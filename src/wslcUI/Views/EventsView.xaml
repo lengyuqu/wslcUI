@@ -24,17 +24,25 @@
                 <ColumnDefinition Width="Auto" />
                 <ColumnDefinition Width="Auto" />
                 <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="Auto" />
             </Grid.ColumnDefinitions>
             <TextBlock Grid.Column="0" Text="活动" FontSize="15" FontWeight="SemiBold"
                        VerticalAlignment="Center" Margin="0,0,12,0" />
             <TextBlock Grid.Column="1" VerticalAlignment="Center" FontSize="12.5" TextWrapping="Wrap"
                        Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                        Text="wslc 主动推送的实时事件，比轮询更快看到容器启停与网络变更。离开本页自动停止监听。" />
-            <Button Grid.Column="2" Content="清空" MinWidth="76"
+            <TextBox Grid.Column="2" MinWidth="180" MaxWidth="260" PlaceholderText="过滤事件（名称 / 动作…）"
+                     VerticalAlignment="Center"
+                     Text="{x:Bind ViewModel.Activity.FilterText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+            <ToggleButton Grid.Column="3" Content="暂停显示" MinWidth="86" VerticalAlignment="Center"
+                          ToolTipService.ToolTip="暂停期间到达的事件直接丢弃，事件流子进程保持运行"
+                          IsChecked="{x:Bind ViewModel.Activity.IsPaused, Mode=TwoWay}" />
+            <Button Grid.Column="4" Content="清空" MinWidth="76"
                     Command="{x:Bind ViewModel.Activity.ClearEventsCommand}" />
-            <Button Grid.Column="3" Content="刷新列表" MinWidth="96"
+            <Button Grid.Column="5" Content="刷新列表" MinWidth="96"
                     Command="{x:Bind ViewModel.RefreshCommand}" />
-            <Button Grid.Column="4" MinWidth="96"
+            <Button Grid.Column="6" MinWidth="96"
                     Style="{StaticResource AccentButtonStyle}"
                     Command="{x:Bind ViewModel.Activity.ToggleEventStreamCommand}"
                     Content="{x:Bind ViewModel.Activity.EventStreamButtonText, Mode=OneWay}" />
@@ -47,7 +55,7 @@
         </StackPanel>
 
         <Grid Grid.Row="2">
-            <ListView ItemsSource="{x:Bind ViewModel.Activity.Events, Mode=OneWay}"
+            <ListView ItemsSource="{x:Bind ViewModel.Activity.VisibleEvents, Mode=OneWay}"
                       SelectionMode="None" Padding="0">
                 <ListView.ItemContainerStyle>
                     <Style TargetType="ListViewItem">
@@ -89,6 +97,10 @@
                        HorizontalAlignment="Center" VerticalAlignment="Center"
                        Foreground="{ThemeResource TextFillColorTertiaryBrush}"
                        Visibility="{x:Bind conv:BoolConverters.InvertToVisibility(ViewModel.Activity.HasEvents), Mode=OneWay}" />
+            <TextBlock Text="没有匹配的事件。调整过滤词或点「清空」重试。"
+                       HorizontalAlignment="Center" VerticalAlignment="Center"
+                       Foreground="{ThemeResource TextFillColorTertiaryBrush}"
+                       Visibility="{x:Bind conv:BoolConverters.ToVisibility(ViewModel.Activity.IsFilterEmptyState), Mode=OneWay}" />
         </Grid>
     </Grid>
 </UserControl>

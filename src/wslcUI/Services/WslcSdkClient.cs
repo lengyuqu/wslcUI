@@ -262,16 +262,16 @@ public sealed class WslcSdkClient : IWslcClient, IDisposable
     // ---- networks (no SDK projection → CLI bridge, see WslcCli.cs) ----
     public Task<IReadOnlyList<UiNetworkInfo>> ListNetworksAsync(CancellationToken ct = default) =>
         WslcCli.ListNetworksAsync(ct);
-    public Task CreateNetworkAsync(string name, CancellationToken ct = default) =>
-        WslcCli.CreateNetworkAsync(name, ct);
+    public Task CreateNetworkAsync(string name, IEnumerable<string>? labels = null, CancellationToken ct = default) =>
+        WslcCli.CreateNetworkAsync(name, labels, ct);
     public Task RemoveNetworkAsync(string name, CancellationToken ct = default) =>
         WslcCli.RemoveNetworkAsync(name, ct);
 
     // ---- volumes (no SDK projection → CLI bridge, see WslcCli.cs) ----
     public Task<IReadOnlyList<VolumeInfo>> ListVolumesAsync(CancellationToken ct = default) =>
         WslcCli.ListVolumesAsync(ct);
-    public Task CreateVolumeAsync(string name, CancellationToken ct = default) =>
-        WslcCli.CreateVolumeAsync(name, ct);
+    public Task CreateVolumeAsync(string name, IEnumerable<string>? labels = null, CancellationToken ct = default) =>
+        WslcCli.CreateVolumeAsync(name, labels, ct);
     public Task RemoveVolumeAsync(string name, CancellationToken ct = default) =>
         WslcCli.RemoveVolumeAsync(name, ct);
 

@@ -66,7 +66,7 @@ Windows 原生 UI 的 **WSL 容器（wslc）图形管理器**。本质 = 给 `ws
 |------|------|
 | `dotnet build wslcUI.sln -c Debug` | 0 错误 0 警告。sln 含 4 个项目：`src/wslcUI`、`tests/wslcUI.Tests`、`tools/ConPtyProbe`、`tools/wslcUI.Verify` |
 | `dotnet build src/wslcUI/wslcUI.csproj -p:Platform=x64 -c Release` | 0 错误 0 警告（Debug 过不代表 Release 过） |
-| `dotnet test tests/wslcUI.Tests/wslcUI.Tests.csproj -p:Platform=x64 -c Debug` | 全部通过（当前 401） |
+| `dotnet test tests/wslcUI.Tests/wslcUI.Tests.csproj -p:Platform=x64 -c Debug` | 全部通过（当前 424） |
 | `dotnet run --project tools/wslcUI.Verify -p:Platform=x64 -c Debug` | 13 PASS / 0 FAIL；V5~V7 在本机 ConPTY 系统故障下记 NA（非代码问题） |
 
 - ⚠️ **本机（WinR9）2026-10-27 起的环境坑：dotnet 命令必须在补齐系统变量的 shell 里跑**。
@@ -421,6 +421,19 @@ WinUI 3 的 `Grid`（`FrameworkElement`）有 `RequestedTheme` 属性，`MainWin
   `InvalidateMeasure`，所以逐行 `BufferChanged` 不会放大开销，别为了"优化"把它去掉。
   这个坑藏得极深：终端视觉验收长期被本机 ConPTY 机器级故障挡住（verify V5~V7 记 NA），
   而单测只覆盖 XTerm.NET 的数据层、不碰这块 Panel。
+- **⚠️ NTFS 目录索引的文件大小会滞后数秒（2026-12-17 AppLog 测试炸出的系统级坑）**：
+  写入句柄仍打开时，`DirectoryInfo.GetFiles(pattern)` / `FindFirstFile` 一族返回的
+  `Length` 可能是**滞后的旧值（甚至 0）**——目录索引的更新与 `WriteFile` 完成不是同步的，
+  全量测试/杀软扫描的高 IO 负载下滞后会拉长。**任何「枚举拿长度」的逻辑都要改成
+  打开句柄读 `stream.Length`**（`AppLog.ReadTail` / `GetLogFiles` 已照此修复，
+  commit 前曾让 4 个单测在全量跑下必现假失败、单跑又消失，极具迷惑性）。
+  另：`FileMode.Append` 会**先创建文件**，新文件会瞬间被 Defender 实时扫描短暂独占，
+  追加打开需带退避重试（`AppLog.OpenWriterLocked`）。
+- **系统日志 `Services/AppLog.cs`（2026-12-17 自 wslstack 移植）**：按天写
+  `%LOCALAPPDATA%\wslcUI\logs\wslcUI-YYYYMMDD.log`，5MB 分卷、保留 14 天/30 文件、
+  线程安全、异常全吞（`LastError` 留观测口）、`WSLCUI_LOG_DIR` 环境变量可覆盖目录（测试用）。
+  记录范围刻意收窄：启动/关闭、未处理异常（App.xaml.cs 两处钩子）、CLI 失败
+  （`MainViewModel.ShowError`）——不是行为审计。
 
 ## 7. 实现进度与剩余项
 

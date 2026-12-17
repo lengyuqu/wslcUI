@@ -90,7 +90,7 @@ public sealed class FakeWslcClient : IWslcClient
             new() { Name = "wslcUI-net", Driver = "bridge", Scope = "local" },
         });
 
-    public Task CreateNetworkAsync(string name, CancellationToken ct = default) => Task.CompletedTask;
+    public Task CreateNetworkAsync(string name, IEnumerable<string>? labels = null, CancellationToken ct = default) => Task.CompletedTask;
 
     public Task RemoveNetworkAsync(string name, CancellationToken ct = default) => Task.CompletedTask;
 
@@ -101,7 +101,7 @@ public sealed class FakeWslcClient : IWslcClient
             new() { Name = "cache-vol", Driver = "vhd" },
         });
 
-    public Task CreateVolumeAsync(string name, CancellationToken ct = default) => Task.CompletedTask;
+    public Task CreateVolumeAsync(string name, IEnumerable<string>? labels = null, CancellationToken ct = default) => Task.CompletedTask;
 
     public Task RemoveVolumeAsync(string name, CancellationToken ct = default) => Task.CompletedTask;
 

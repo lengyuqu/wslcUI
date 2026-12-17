@@ -18,6 +18,18 @@ public partial class App : Application
     {
         this.InitializeComponent();
 
+        // 系统日志（移植自 wslstack）：进程内的第一件事就是把它立起来，
+        // 之后的启动流程、未处理异常才有处可落。日志失败不影响主流程。
+        AppLog.Initialize("gui");
+        AppLog.Info("应用启动");
+
+        // 未处理异常落盘：InfoBar 能接住的错误走 MainViewModel.ShowError；
+        // 接不住的（XAML 绑定崩溃、后台线程异常）只能靠这两个钩子留痕。
+        this.UnhandledException += (_, e) =>
+            AppLog.Error("UI 未处理异常", e.Exception);
+        AppDomain.CurrentDomain.UnhandledException += (_, e) =>
+            AppLog.Error("进程级未处理异常", e.ExceptionObject as System.Exception);
+
         // 在 Application 创建阶段读取并应用主题。App 继承自 Application（DependencyObject）
         // 且自带 RequestedTheme 属性（Window 没有 RequestedTheme），App-level 的 RequestedTheme
         // 会被 Window.Content 及所有子元素正确继承并触发 ThemeResource 重解析。

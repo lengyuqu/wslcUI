@@ -55,7 +55,11 @@ public sealed partial class MainWindow : Window
         // 关窗即释放 DI 容器：WslcSdkClient.Dispose 会 Terminate SDK Session，
         // 否则进程退出时 session storage（%LOCALAPPDATA%\wslcUI\session 下的
         // VM / 镜像资源）不会被清理，一直残留。
-        this.Closed += (_, _) => App.Services.Dispose();
+        this.Closed += (_, _) =>
+        {
+            AppLog.Info("主窗口关闭，释放资源");
+            App.Services.Dispose();
+        };
 
         // 恢复上次保存的主题（用户偏好），无保存值时保持 VM 默认 = ElementTheme.Default
         var saved = UserSettings.LoadTheme();
@@ -108,6 +112,46 @@ public sealed partial class MainWindow : Window
                 ViewModel.IsInfoBarOpen = true;
             }
         };
+
+        // 事件驱动的列表自动刷新（经验来自 wslstack 的 events → forceLists）：
+        // 引擎一推事件（容器启停、镜像拉取/构建、网络变更），去抖 1.2s 后静默刷新
+        // 容器与镜像列表 —— 用户不用再手动点「刷新」才能看到引擎外部的变化。
+        // 去抖用不重复的一次性计时器：事件风暴期间只在首个事件后刷一次。
+        _eventRefreshTimer = App.DispatcherQueue.CreateTimer();
+        _eventRefreshTimer.Interval = TimeSpan.FromMilliseconds(EventRefreshDebounceMs);
+        _eventRefreshTimer.IsRepeating = false;
+        _eventRefreshTimer.Tick += OnEventRefreshTick;
+        ViewModel.Activity.EngineEventSeen += (_, _) =>
+        {
+            // 已在跑的计时器不重启：固定「首个事件后 1.2s」足够跟手，且免去
+            // DispatcherQueueTimer 没有 Restart API 的麻烦。
+            if (!_eventRefreshTimer.IsRunning) _eventRefreshTimer.Start();
+        };
+    }
+
+    /// <summary>事件驱动刷新的去抖窗口（毫秒）。合并引擎事件风暴。</summary>
+    private const int EventRefreshDebounceMs = 1200;
+
+    private Microsoft.UI.Dispatching.DispatcherQueueTimer? _eventRefreshTimer;
+
+    /// <summary>
+    /// 去抖到期：静默刷新容器 + 镜像列表与概览计数卡。
+    /// 失败一律静默 —— 自动刷新不该打扰用户（错误会在用户下一次显式操作时正常上报）。
+    /// 忙碌（用户正在操作）时跳过本轮，避免与用户操作互相打断。
+    /// </summary>
+    private async void OnEventRefreshTick(Microsoft.UI.Dispatching.DispatcherQueueTimer sender, object args)
+    {
+        if (ViewModel.IsBusy) return;
+        try
+        {
+            await ViewModel.RefreshContainersAsync();
+            await ViewModel.RefreshImagesAsync();
+            ViewModel.UpdateDashboardSummary();
+        }
+        catch (System.Exception)
+        {
+            // 静默：见方法注释。
+        }
     }
 
     private void OnViewModelPropertyChanged(object? sender, PropertyChangedEventArgs e)

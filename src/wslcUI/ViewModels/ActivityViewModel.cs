@@ -40,7 +40,35 @@ public sealed partial class ActivityViewModel : ObservableObject
     /// <summary>请求按统一规则报错（异常格式化到 InfoBar）。</summary>
     public event EventHandler<Exception>? ErrorRaised;
 
+    /// <summary>
+    /// 引擎事件的「脉冲」：只要 wslc 推送了任何一条事件就触发一次（与过滤 /
+    /// 暂停状态无关）。外壳据此做**去抖自动刷新** —— 容器启停、镜像增删不用等
+    /// 用户手动点「刷新」就能反映到列表里（经验来自 wslstack 的 events→forceLists）。
+    /// 回调可能来自后台线程，订阅方自行负责 marshal。
+    /// </summary>
+    public event EventHandler? EngineEventSeen;
+
+    /// <summary>全部事件的主列表（环形上限内，最新在前）。过滤只影响 <see cref="VisibleEvents"/>。</summary>
     [ObservableProperty] public partial ObservableCollection<ContainerEvent> Events { get; set; } = new();
+
+    /// <summary>过滤后的可见列表（ListView 绑定目标）。过滤词为空时与 <see cref="Events"/> 内容一致。</summary>
+    public ObservableCollection<ContainerEvent> VisibleEvents { get; } = new();
+
+    /// <summary>事件过滤词：命中 Summary / 类别动作 / 名称 / ID / 镜像 / 明细任一即显示。</summary>
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ActivitySummary))]
+    [NotifyPropertyChangedFor(nameof(HasVisibleEvents))]
+    [NotifyPropertyChangedFor(nameof(IsFilterEmptyState))]
+    public partial string FilterText { get; set; } = "";
+
+    /// <summary>
+    /// 暂停**显示**（不暂停流）：暂停期间到达的事件直接丢弃（环形缓冲也不再增长），
+    /// 恢复后从新事件继续。与「停止监听」的区别是 wslc 子进程保持存活、不重复付
+    /// 启动成本 —— 语义对齐 wslstack 事件面板的暂停/继续。
+    /// </summary>
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ActivitySummary))]
+    public partial bool IsPaused { get; set; }
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(ActivitySummary))]
@@ -49,13 +77,29 @@ public sealed partial class ActivityViewModel : ObservableObject
 
     [ObservableProperty] public partial bool HasEvents { get; set; }
 
+    /// <summary>可见列表是否为空（空态 / 过滤空态的判定用）。</summary>
+    public bool HasVisibleEvents => VisibleEvents.Count > 0;
+
+    /// <summary>主列表有事件但过滤后一条不剩 → 显示「没有匹配」而不是「还没有事件」。</summary>
+    public bool IsFilterEmptyState => HasEvents && !HasVisibleEvents;
+
     /// <summary>事件总数（受环形上限约束，故为「最近 N 条」）。</summary>
     public string EventCountText => Events.Count.ToString(CultureInfo.InvariantCulture);
 
-    /// <summary>工具条上的状态摘要。</summary>
-    public string ActivitySummary => IsEventStreamRunning
-        ? $"监听中 · 最近 {Events.Count} 条"
-        : (Events.Count > 0 ? $"已停止 · 留存 {Events.Count} 条" : "未开始监听");
+    /// <summary>工具条上的状态摘要；过滤生效时附匹配数，暂停时如实标注。</summary>
+    public string ActivitySummary
+    {
+        get
+        {
+            var state = IsEventStreamRunning
+                ? (IsPaused ? "已暂停（事件流继续）" : "监听中")
+                : (Events.Count > 0 ? "已停止" : "未开始监听");
+            var text = Events.Count > 0 ? $"{state} · 共 {Events.Count} 条" : state;
+            if (!string.IsNullOrWhiteSpace(FilterText) && Events.Count > 0)
+                text += $" · 匹配 {VisibleEvents.Count} 条";
+            return text;
+        }
+    }
 
     /// <summary>开始/停止按钮的文案（随运行状态切换）。</summary>
     public string EventStreamButtonText => IsEventStreamRunning ? "停止监听" : "开始监听";
@@ -135,6 +179,10 @@ public sealed partial class ActivityViewModel : ObservableObject
     /// </summary>
     private void OnEventReceived(object? sender, ContainerEvent e)
     {
+        // 脉冲先于一切状态检查发出：暂停 / 过滤都不应掩盖「引擎发生了事」这一事实，
+        // 外壳的自动刷新依赖它。
+        EngineEventSeen?.Invoke(this, EventArgs.Empty);
+
         var q = _uiQueue;
         if (q is null) return;
         if (q.HasThreadAccess) AppendEvent(e);
@@ -143,11 +191,49 @@ public sealed partial class ActivityViewModel : ObservableObject
 
     private void AppendEvent(ContainerEvent e)
     {
+        if (IsPaused) return; // 暂停显示：直接丢弃，环形缓冲也不增长
+
         // 最新的排在最上面，与「刚发生的事最该被看到」一致。
         Events.Insert(0, e);
         while (Events.Count > MaxEvents) Events.RemoveAt(Events.Count - 1);
         HasEvents = Events.Count > 0;
+        if (MatchesFilter(e))
+        {
+            VisibleEvents.Insert(0, e);
+            while (VisibleEvents.Count > MaxEvents) VisibleEvents.RemoveAt(VisibleEvents.Count - 1);
+        }
         OnPropertyChanged(nameof(EventCountText));
+        OnPropertyChanged(nameof(ActivitySummary));
+        OnPropertyChanged(nameof(HasVisibleEvents));
+        OnPropertyChanged(nameof(IsFilterEmptyState));
+    }
+
+    /// <summary>事件是否命中过滤词（空词全过）。对 Summary / 类别动作 / 名称 / ID / 镜像 / 明细做大小写无关包含匹配。</summary>
+    private bool MatchesFilter(ContainerEvent e)
+    {
+        var q = (FilterText ?? "").Trim();
+        if (q.Length == 0) return true;
+        return e.Summary.Contains(q, StringComparison.OrdinalIgnoreCase)
+               || e.CategoryAction.Contains(q, StringComparison.OrdinalIgnoreCase)
+               || e.Name.Contains(q, StringComparison.OrdinalIgnoreCase)
+               || e.ObjectId.Contains(q, StringComparison.OrdinalIgnoreCase)
+               || e.Image.Contains(q, StringComparison.OrdinalIgnoreCase)
+               || e.Details.Contains(q, StringComparison.OrdinalIgnoreCase);
+    }
+
+    partial void OnFilterTextChanged(string value) => RebuildVisibleEvents();
+
+    /// <summary>按当前过滤词整体重建可见列表（过滤词变化 / 清空后调用）。</summary>
+    private void RebuildVisibleEvents()
+    {
+        VisibleEvents.Clear();
+        foreach (var e in Events)
+        {
+            if (MatchesFilter(e)) VisibleEvents.Add(e);
+            while (VisibleEvents.Count > MaxEvents) VisibleEvents.RemoveAt(VisibleEvents.Count - 1);
+        }
+        OnPropertyChanged(nameof(HasVisibleEvents));
+        OnPropertyChanged(nameof(IsFilterEmptyState));
         OnPropertyChanged(nameof(ActivitySummary));
     }
 
@@ -178,8 +264,11 @@ public sealed partial class ActivityViewModel : ObservableObject
     private void ClearEvents()
     {
         Events.Clear();
+        VisibleEvents.Clear();
         HasEvents = false;
         OnPropertyChanged(nameof(EventCountText));
         OnPropertyChanged(nameof(ActivitySummary));
+        OnPropertyChanged(nameof(HasVisibleEvents));
+        OnPropertyChanged(nameof(IsFilterEmptyState));
     }
 }

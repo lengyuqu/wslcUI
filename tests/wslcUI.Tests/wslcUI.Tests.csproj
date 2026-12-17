@@ -28,6 +28,7 @@
   <ItemGroup>
     <!-- P4-R2 spike 夹具：WSL script 采集的真实 VT 流（ls/grep/vi/top） -->
     <Content Include="TestData\**\*.vt" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="xunit.runner.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
 </Project>

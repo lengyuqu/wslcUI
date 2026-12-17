@@ -23,6 +23,7 @@
                 <ColumnDefinition Width="220" />
                 <ColumnDefinition Width="220" />
                 <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="220" />
                 <ColumnDefinition Width="*" />
                 <ColumnDefinition Width="Auto" />
             </Grid.ColumnDefinitions>
@@ -33,9 +34,14 @@
             <TextBox Grid.Column="2" PlaceholderText="新网络名称" VerticalAlignment="Center"
                      Text="{x:Bind ViewModel.NetworkPage.NewNetworkName, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
             <Button Grid.Column="3" Content="新建网络" Style="{StaticResource AccentButtonStyle}"
+                    VerticalAlignment="Center"
                     Command="{x:Bind ViewModel.NetworkPage.CreateNetworkCommand}"
                     IsEnabled="{x:Bind ViewModel.NetworkPage.CanCreate, Mode=OneWay}" />
-            <StackPanel Grid.Column="5" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+            <!-- 标签（吸收自 wslstack）：每行 KEY=VALUE，经 LabelParser 校验后以重复 -l 传给 wslc。 -->
+            <TextBox Grid.Column="4" Height="52" AcceptsReturn="True" TextWrapping="Wrap"
+                     PlaceholderText="标签（每行 KEY=VALUE，可留空）" VerticalAlignment="Center"
+                     Text="{x:Bind ViewModel.NetworkPage.NewNetworkLabels, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+            <StackPanel Grid.Column="6" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
                 <TextBlock FontSize="12" VerticalAlignment="Center"
                            Foreground="{ThemeResource TextFillColorSecondaryBrush}">
                     <Run Text="排序 " /><Run Text="{x:Bind ViewModel.NetworkPage.SortSummary, Mode=OneWay}" />

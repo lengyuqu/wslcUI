@@ -1,3 +1,4 @@
+using System.Globalization;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using wslcUI.Models;
@@ -66,7 +67,26 @@ public sealed partial class ImagesViewModel : FilteredListViewModel<ImageInfo>
     [ObservableProperty] public partial bool CanAct { get; set; }
     [ObservableProperty] public partial bool CanPush { get; set; }
     [ObservableProperty] public partial bool CanTag { get; set; }
-    [ObservableProperty] public partial bool IsWorking { get; set; }
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanCancel))]
+    public partial bool IsWorking { get; set; }
+
+    /// <summary>有操作在跑时显示「取消」（拉取/推送都可能拖很久，得有后悔药）。</summary>
+    public bool CanCancel => IsWorking;
+
+    // ---- 多选批量删除（经验来自 wslstack #7，交互对齐容器页的 Select 模式）----
+    // 选中集合存 **引用**（Reference）而非对象引用：镜像每轮刷新都是新实例，
+    // 存引用会因实例替换而失效 —— 与容器页 SelectedNames 存名称同理。
+    [ObservableProperty] public partial bool IsSelectMode { get; set; }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(SelectedCountText))]
+    public partial HashSet<string> SelectedReferences { get; set; } = new();
+
+    /// <summary>已选数量文本（多选工具条用）。</summary>
+    public string SelectedCountText => SelectedReferences.Count.ToString(CultureInfo.InvariantCulture);
+
+    [ObservableProperty] public partial bool CanBatchDelete { get; set; }
 
     private CancellationTokenSource? _cts;
     private bool _globalBusy;
@@ -116,6 +136,92 @@ public sealed partial class ImagesViewModel : FilteredListViewModel<ImageInfo>
         CanAct = idle && SelectedItem is not null;
         CanPush = idle && SelectedItem is not null;
         CanTag = idle && SelectedItem is not null && !string.IsNullOrWhiteSpace(TagTarget);
+        CanBatchDelete = idle && SelectedReferences.Count > 0;
+    }
+
+    // ---- 多选批量删除 ----
+
+    /// <summary>进入/退出多选模式。退出时清空选择，避免下次进入残留上次的勾选。</summary>
+    [RelayCommand]
+    private void ToggleSelectMode()
+    {
+        IsSelectMode = !IsSelectMode;
+        if (!IsSelectMode) SetSelection(Array.Empty<string>());
+    }
+
+    /// <summary>
+    /// 同步 ListView 多选给批量操作（视图在 SelectionChanged 里调用）。
+    /// 唯一入口，避免勾选集合与 UI 各持一份。
+    /// </summary>
+    public void SetSelection(IEnumerable<string> references)
+    {
+        SelectedReferences = new HashSet<string>(references, StringComparer.Ordinal);
+        RecomputeCanStates();
+    }
+
+    /// <summary>
+    /// 批量删除选中镜像。骨架对齐容器页 <c>RunBulkAsync</c>：**单个失败不中断其余**，
+    /// 最后汇总成功/失败；全部成功只刷新一次列表。
+    /// </summary>
+    [RelayCommand]
+    private async Task BatchDeleteImagesAsync()
+    {
+        var targets = SelectedReferences.ToList();
+        if (targets.Count == 0) return;
+
+        if (_dialogs is not null && !await _dialogs.ConfirmAsync(
+                "批量删除镜像", $"确定删除选中的 {targets.Count} 个镜像？此操作不可撤销。"))
+            return;
+
+        var ct = BeginOp();
+        StatusRequested?.Invoke(this, $"批量删除 {targets.Count} 个镜像…");
+        var ok = 0;
+        var failed = new List<string>();
+        try
+        {
+            foreach (var reference in targets)
+            {
+                try
+                {
+                    await _client.DeleteImageAsync(reference, ct);
+                    ok++;
+                }
+                catch (OperationCanceledException)
+                {
+                    throw; // 用户取消：立即中止，不记为失败
+                }
+                catch (Exception ex)
+                {
+                    // 逐项容错：一个镜像失败（如已被删）不该让整批停下来。
+                    failed.Add($"{reference}：{ex.Message}");
+                }
+            }
+
+            SelectedItem = null;
+            SetSelection(Array.Empty<string>());
+            await _res.RefreshImagesAsync();
+            Refresh();
+
+            StatusRequested?.Invoke(this, failed.Count == 0
+                ? $"已删除 {ok} 个镜像"
+                : $"已删除 {ok} 个，{failed.Count} 个失败");
+            Succeeded?.Invoke(this, EventArgs.Empty);
+            if (failed.Count > 0)
+            {
+                var msg = "部分删除失败：\n" + string.Join("\n", failed.Take(5));
+                if (failed.Count > 5) msg += $"\n…另有 {failed.Count - 5} 个";
+                NotifyRequested?.Invoke(this,
+                    (msg, Microsoft.UI.Xaml.Controls.InfoBarSeverity.Warning));
+            }
+        }
+        catch (Exception ex)
+        {
+            ErrorRaised?.Invoke(this, ex);
+        }
+        finally
+        {
+            EndOp();
+        }
     }
 
     /// <summary>由壳同步全局忙碌（主刷新 / 其它页长操作期间不允许并发操作）。</summary>
@@ -141,6 +247,14 @@ public sealed partial class ImagesViewModel : FilteredListViewModel<ImageInfo>
         IsWorking = false;
         BusyChanged?.Invoke(this, false);
     }
+
+    /// <summary>
+    /// 取消当前拉取/推送（能力吸收自 wslstack 的任务日志取消）：取消令牌会让
+    /// <see cref="WslcCli"/> 杀掉整个 wslc 进程树。取消以「操作已取消」提示呈现，
+    /// 不当错误上报（<see cref="MainViewModel.ShowError"/> 已区分）。
+    /// </summary>
+    [RelayCommand]
+    private void CancelWork() => _cts?.Cancel();
 
     private static string AppendLine(string text, string line) =>
         string.IsNullOrEmpty(text) ? line : text + "\n" + line;
