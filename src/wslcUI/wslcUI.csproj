@@ -13,7 +13,7 @@
          二进制之间没有任何版本差异（v1.0.0 之后攒了 14 个 commit 才补上）。
          FileVersion / ProductVersion / InformationalVersion 由 SDK 从 Version 推导，
          ProductVersion 还会自动追加 SourceRevisionId（commit hash）便于溯源。 -->
-    <Version>1.4.1</Version>
+    <Version>1.5.0</Version>
 
     <!-- 开源协议：MIT，正文见仓库根目录 LICENSE。
          用 PackageLicenseExpression 而不是 PackageLicenseFile，工具链（NuGet / SBOM）
