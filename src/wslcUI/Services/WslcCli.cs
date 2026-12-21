@@ -144,6 +144,56 @@ internal static class WslcCli
         return exit == 0 ? ParseImageList(stdout) : throw CliFailed("wslc images", exit, stderr);
     }
 
+    // The display parser deliberately tolerates old/unknown output; a mutating
+    // operation cannot use its empty result as proof that the CLI store is empty.
+    internal static async Task<IReadOnlyList<string>> ListImageReferencesStrictAsync(CancellationToken ct)
+    {
+        var (exit, stdout, stderr) = await RunAsync(new[] { "images" }, ct).ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
+        if (exit != 0) throw CliFailed("wslc images", exit, stderr);
+        return ParseImageReferencesStrict(stdout);
+    }
+
+    internal static IReadOnlyList<string> ParseImageReferencesStrict(string output)
+    {
+        // Only the observed five-column English/Chinese shapes are accepted.
+        // Do not skip preambles, separators, malformed or unaddressable rows:
+        // any of them could conceal a reference relevant to routing.
+        var lines = output.Split('\n');
+        var headerSeen = false;
+        var references = new List<string>();
+        foreach (var raw in lines)
+        {
+            var line = raw.TrimEnd('\r');
+            if (string.IsNullOrWhiteSpace(line)) continue;
+            if (!headerSeen)
+            {
+                var captions = Regex.Split(line.Trim(), @" {2,}");
+                var english = new[] { "REPOSITORY", "TAG", "IMAGE ID", "CREATED", "SIZE" };
+                var chinese = new[] { "存储库", "标记", "图像 ID", "已创建", "大小" };
+                for (var i = 0; i < captions.Length; i++) captions[i] = captions[i].Trim();
+                if (!System.Linq.Enumerable.SequenceEqual(captions, english) &&
+                    !System.Linq.Enumerable.SequenceEqual(captions, chinese))
+                    throw new InvalidOperationException("无法可靠识别 CLI 镜像表头，已拒绝操作。");
+                headerSeen = true;
+                continue;
+            }
+
+            var row = Regex.Match(line,
+                @"^(?<repo>\S+) {2,}(?<tag>\S+) {2,}(?<id>(?:sha256:)?[0-9a-fA-F]{12,64}) {2,}(?<created>\S+(?: \S+)*) {2,}(?<size>[0-9]+(?:[.,][0-9]+)?[KMGTPE]?i?B) *$",
+                RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
+            if (!row.Success)
+                throw new InvalidOperationException("无法可靠解析 CLI 镜像行，已拒绝操作。");
+            var reference = row.Groups["repo"].Value + ":" + row.Groups["tag"].Value;
+            // Validate every row now, not only rows that happen to match.
+            WslcSdkClient.CanonicalImageReference(reference);
+            references.Add(reference);
+        }
+        if (!headerSeen)
+            throw new InvalidOperationException("CLI 镜像表缺少已知表头，已拒绝操作。");
+        return references;
+    }
+
     public static async Task StartAsync(string name, CancellationToken ct)
     {
         var (exit, _, stderr) = await RunAsync(new[] { "start", name }, ct).ConfigureAwait(false);
@@ -346,42 +396,10 @@ internal static class WslcCli
         if (!File.Exists(Path.Combine(contextDir, "Dockerfile")) &&
             !File.Exists(Path.Combine(contextDir, "Containerfile")))
             throw new FileNotFoundException("上下文中未找到 Dockerfile / Containerfile。", contextDir);
-        EnsureExe();
-
-        var psi = new ProcessStartInfo
-        {
-            FileName = ExePath,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            StandardOutputEncoding = System.Text.Encoding.UTF8,
-            StandardErrorEncoding = System.Text.Encoding.UTF8,
-        };
         // ArgumentList 逐参数传递：tag / contextDir 含空格或引号时不会被
         // Arguments 字符串拼接错误拆分（见 RunAsync 同款说明）。
-        psi.ArgumentList.Add("build");
-        psi.ArgumentList.Add("-t");
-        psi.ArgumentList.Add(tag);
-        psi.ArgumentList.Add(contextDir);
-
-        using var proc = Process.Start(psi)
-            ?? throw new InvalidOperationException("无法启动 wslc 进程。");
-        // 取消即杀进程：build 可以跑几分钟，取消后本方法退出、再没人读 stdout，
-        // 子进程会写在 4 KB 管道缓冲上永久阻塞成孤儿（`using` 只 Dispose 不 Kill）。
-        using var _reg = ct.Register(() =>
-        {
-            try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { /* best effort */ }
-        });
-        proc.OutputDataReceived += (_, e) =>
-        {
-            if (e.Data is not null) progress?.Report(e.Data);
-        };
-        proc.BeginOutputReadLine();
-        var stderr = await proc.StandardError.ReadToEndAsync(ct).ConfigureAwait(false);
-        await proc.WaitForExitAsync(ct).ConfigureAwait(false);
-        if (proc.ExitCode != 0)
-            throw new InvalidOperationException($"wslc build 失败 (exit {proc.ExitCode}): {stderr.Trim()}");
+        await RunStreamingAsync(new[] { "build", "-t", tag, contextDir }, progress, "wslc build", ct)
+            .ConfigureAwait(false);
     }
 
     public static async Task<string> GetLogsAsync(string name, CancellationToken ct)
@@ -1154,6 +1172,7 @@ internal static class WslcCli
     private static async Task<(int Exit, string Stdout, string Stderr)> RunCoreAsync(
         string[] args, string? stdin, CancellationToken ct)
     {
+        ct.ThrowIfCancellationRequested();
         EnsureExe();
 
         var psi = new ProcessStartInfo
@@ -1181,36 +1200,131 @@ internal static class WslcCli
         // 也无法借引号给 wslc 注入额外参数。
         foreach (var a in args) psi.ArgumentList.Add(a);
 
-        using var proc = Process.Start(psi)
-            ?? throw new InvalidOperationException("无法启动 wslc 进程。");
+        return await RunCapturedProcessAsync(psi, stdin, ct).ConfigureAwait(false);
+    }
 
-        // Safety net: if the caller cancels, kill the process so we don't hang
-        // on a slow or stuck CLI call. Generic guard for every bridged command;
-        // the canceller is the only signal that breaks a hung call — wslc has
-        // no `--timeout` we can pass.
-        using var _reg = ct.Register(() =>
+    // Internal seam for exercising real process lifetimes without invoking wslc.
+    // Test delegates can model termination/async-wait failures without OS policy changes.
+    internal static async Task<(int Exit, string Stdout, string Stderr)> RunCapturedProcessAsync(
+        ProcessStartInfo psi, string? stdin, CancellationToken ct,
+        Action<Process>? terminate = null, Func<Process, Task>? waitForExit = null)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (!psi.RedirectStandardOutput || !psi.RedirectStandardError ||
+            (stdin is not null && !psi.RedirectStandardInput))
+            throw new ArgumentException("进程必须重定向输出流及所需的输入流。", nameof(psi));
+
+        using var proc = new Process { StartInfo = psi };
+        var killGate = new object();
+        var cancellationKillSucceeded = false;
+        void TryKill(bool forCancellation)
         {
-            // entireProcessTree：wslc 可能派生子进程，只杀父进程会留孤儿
-            // （与 EventStreamService.Stop 的结论保持一致）。
-            try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { /* best effort */ }
-        });
-
-        // 两个流必须**并发**排空，而且要在写 stdin 之前就启动：子进程完全可能
-        // 在读 stdin 前先往 stdout/stderr 灌满 4 KB 管道（login 失败时两边都有
-        // 内容）——先 WriteAsync 会双向阻塞。串行读同理。
-        var stdoutTask = proc.StandardOutput.ReadToEndAsync(ct);
-        var stderrTask = proc.StandardError.ReadToEndAsync(ct);
-
-        // 写完立刻 Close() 发 EOF —— 否则 wslc 会一直等更多输入而永不退出。
-        if (stdin is not null)
+            lock (killGate)
+            {
+                try
+                {
+                    if (proc.HasExited) return;
+                    if (terminate is null) proc.Kill(entireProcessTree: true);
+                    else terminate(proc);
+                    if (forCancellation) cancellationKillSucceeded = true;
+                }
+                catch { /* System refusal or an exit race: termination is best effort. */ }
+            }
+        }
+        using var _reg = ct.Register(() => TryKill(forCancellation: true));
+        lock (killGate)
         {
-            await proc.StandardInput.WriteAsync(stdin).ConfigureAwait(false);
-            proc.StandardInput.Flush();
-            proc.StandardInput.Close();
+            // Registration precedes launch, so registration failure cannot leak a
+            // child. The same lock closes the cancellation-versus-start race.
+            ct.ThrowIfCancellationRequested();
+            if (!proc.Start()) throw new InvalidOperationException("无法启动 wslc 进程。");
         }
 
-        await Task.WhenAll(stdoutTask, stderrTask).ConfigureAwait(false);
-        await proc.WaitForExitAsync(ct).ConfigureAwait(false);
+        // Do not cancel the drains or parent wait: Kill may fail. On an I/O
+        // failure request termination, but still join all the other lifetime tasks.
+        async Task<string> DrainAsync(StreamReader reader)
+        {
+            try { return await reader.ReadToEndAsync().ConfigureAwait(false); }
+            catch { TryKill(forCancellation: false); throw; }
+        }
+
+        async Task WaitForParentAsync()
+        {
+            try
+            {
+                await (waitForExit is null ? proc.WaitForExitAsync() : waitForExit(proc))
+                    .ConfigureAwait(false);
+            }
+            catch (Exception asyncWaitError)
+            {
+                TryKill(forCancellation: false);
+                try
+                {
+                    // Avoid blocking a UI thread if the async process wait failed.
+                    await Task.Run(() => proc.WaitForExit()).ConfigureAwait(false);
+                }
+                catch (Exception syncWaitError)
+                {
+                    throw new AggregateException("无法确认 wslc 父进程已退出。", asyncWaitError, syncWaitError);
+                }
+                throw;
+            }
+        }
+
+        async Task WriteInputAsync()
+        {
+            if (stdin is null) return;
+            var writer = proc.StandardInput;
+            try
+            {
+                // A refused Kill must not turn a partially written input into an
+                // early cancellation result. Keep feeding until the process exits
+                // or the pipe fails, just as we keep draining and waiting.
+                await writer.WriteAsync(stdin.AsMemory()).ConfigureAwait(false);
+                await writer.FlushAsync().ConfigureAwait(false);
+                writer.Close(); // EOF: wslc waits for this before processing login.
+            }
+            catch
+            {
+                // Do not synchronously flush a potentially blocked writer on failure.
+                try { writer.BaseStream.Close(); } catch { /* best effort */ }
+                TryKill(forCancellation: false);
+                throw;
+            }
+        }
+
+        // Start both drains and the exit wait before writing stdin: the child may
+        // fill either output pipe before reading input. These tasks are joined even
+        // when another task fails, so a failed write cannot abandon a live parent.
+        var stdoutTask = DrainAsync(proc.StandardOutput);
+        var stderrTask = DrainAsync(proc.StandardError);
+        var exitTask = WaitForParentAsync();
+        var inputTask = WriteInputAsync();
+        bool CancellationKilledProcess()
+        {
+            lock (killGate) return cancellationKillSucceeded;
+        }
+        var allTasks = Task.WhenAll(stdoutTask, stderrTask, exitTask, inputTask);
+        try
+        {
+            await allTasks.ConfigureAwait(false);
+        }
+        catch
+        {
+            // Killing while writing stdin can surface as a broken pipe rather than
+            // cancellation. Preserve unrelated drain/wait failures instead of masking them.
+            if (stdoutTask.IsCompletedSuccessfully && stderrTask.IsCompletedSuccessfully &&
+                exitTask.IsCompletedSuccessfully && CancellationKilledProcess() && proc.ExitCode != 0 &&
+                (inputTask.IsCanceled || inputTask.Exception?.InnerException is IOException or ObjectDisposedException))
+                throw new OperationCanceledException("wslc 进程在取消期间退出，输入流未完成。",
+                    inputTask.Exception?.InnerException, ct);
+            if (allTasks.Exception is { InnerExceptions.Count: > 1 } errors)
+                throw errors; // Do not hide a second drain or exit-observation failure.
+            throw;
+        }
+
+        if (CancellationKilledProcess() && proc.ExitCode != 0)
+            throw new OperationCanceledException(ct);
         return (proc.ExitCode, stdoutTask.Result, stderrTask.Result);
     }
 
@@ -1221,6 +1335,7 @@ internal static class WslcCli
     private static async Task RunStreamingAsync(
         string[] args, IProgress<string>? progress, string command, CancellationToken ct)
     {
+        ct.ThrowIfCancellationRequested();
         EnsureExe();
 
         var psi = new ProcessStartInfo
@@ -1235,24 +1350,127 @@ internal static class WslcCli
         };
         foreach (var a in args) psi.ArgumentList.Add(a);
 
-        using var proc = Process.Start(psi)
-            ?? throw new InvalidOperationException("无法启动 wslc 进程。");
-        using var _reg = ct.Register(() =>
-        {
-            // entireProcessTree：wslc 可能派生子进程，只杀父进程会留孤儿
-            // （与 EventStreamService.Stop 的结论保持一致）。
-            try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { /* best effort */ }
-        });
+        await RunStreamingProcessAsync(psi, progress, command, ct).ConfigureAwait(false);
+    }
 
-        proc.OutputDataReceived += (_, e) =>
+    // Internal seam also lets tests exercise real process lifetime without wslc.
+    internal static async Task RunStreamingProcessAsync(
+        ProcessStartInfo psi, IProgress<string>? progress, string command, CancellationToken ct,
+        Action<Process>? terminate = null, Func<Process, Task>? waitForExit = null,
+        Action? beforeStart = null)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (!psi.RedirectStandardOutput || !psi.RedirectStandardError)
+            throw new ArgumentException("进程必须重定向输出流。", nameof(psi));
+
+        using var proc = new Process { StartInfo = psi };
+        var killGate = new object();
+        var killed = false;
+        void TryKill(bool forCancellation)
         {
-            if (e.Data is not null) progress?.Report(e.Data);
-        };
-        proc.BeginOutputReadLine();
-        // stderr 并发排空（同 RunCoreAsync 的死锁理由）。
-        var stderrTask = proc.StandardError.ReadToEndAsync(ct);
-        await proc.WaitForExitAsync(ct).ConfigureAwait(false);
-        var stderr = await stderrTask.ConfigureAwait(false);
+            lock (killGate)
+            {
+                try
+                {
+                    if (proc.HasExited) return;
+                    if (terminate is null) proc.Kill(entireProcessTree: true);
+                    else terminate(proc);
+                    if (forCancellation) killed = true;
+                }
+                catch { /* System refusal or an exit race: termination is best effort. */ }
+            }
+        }
+        using var _reg = ct.Register(() => TryKill(forCancellation: true));
+        lock (killGate)
+        {
+            // Register before launch, and serialize the final cancellation check
+            // with the callback, so neither registration failure nor a race leaks
+            // a started child without a termination request.
+            beforeStart?.Invoke(); // Test-only synchronization point; never supplied in production.
+            ct.ThrowIfCancellationRequested();
+            if (!proc.Start()) throw new InvalidOperationException("无法启动 wslc 进程。");
+        }
+
+        async Task WaitForParentAsync()
+        {
+            try
+            {
+                await (waitForExit is null ? proc.WaitForExitAsync() : waitForExit(proc))
+                    .ConfigureAwait(false);
+            }
+            catch (Exception asyncWaitError)
+            {
+                TryKill(forCancellation: false);
+                try
+                {
+                    // Keep the lifetime barrier even when async wait fails. This
+                    // can wait indefinitely if the OS refuses the termination.
+                    await Task.Run(() => proc.WaitForExit()).ConfigureAwait(false);
+                }
+                catch (Exception syncWaitError)
+                {
+                    throw new AggregateException("无法确认 wslc 父进程已退出。", asyncWaitError, syncWaitError);
+                }
+                throw; // Retain the original async-wait failure after reaping.
+            }
+        }
+
+        // Read both streams concurrently without a cancellation token. The kill
+        // request may fail; returning early would leave a live, unprotected child.
+        // Bound individual lines and retained stderr even if a child never emits LF.
+        async Task DrainAsync(StreamReader reader, Action<string> consume)
+        {
+            try
+            {
+                var chars = new char[4096];
+                int count;
+                while ((count = await reader.ReadAsync(chars.AsMemory()).ConfigureAwait(false)) != 0)
+                    consume(new string(chars, 0, count));
+            }
+            catch
+            {
+                TryKill(forCancellation: false);
+                throw;
+            }
+        }
+
+        const int maxLine = 8192;
+        const int maxError = 32768;
+        var line = new System.Text.StringBuilder();
+        var error = new System.Text.StringBuilder();
+        void ReportLine()
+        {
+            try { progress?.Report(line.ToString().TrimEnd('\r')); } catch { /* Keep draining. */ }
+            line.Clear();
+        }
+        var stdoutTask = DrainAsync(proc.StandardOutput, chunk =>
+        {
+            foreach (var ch in chunk)
+            {
+                if (ch == '\n') ReportLine();
+                else if (line.Length < maxLine) line.Append(ch);
+            }
+        });
+        var stderrTask = DrainAsync(proc.StandardError, chunk =>
+        {
+            error.Append(chunk);
+            if (error.Length > maxError) error.Remove(0, error.Length - maxError);
+        });
+        var exitTask = WaitForParentAsync();
+        var allTasks = Task.WhenAll(stdoutTask, stderrTask, exitTask);
+        try { await allTasks.ConfigureAwait(false); }
+        catch
+        {
+            if (allTasks.Exception is { InnerExceptions.Count: > 1 } errors)
+                throw errors; // Preserve simultaneous drain and exit-observation faults.
+            throw;
+        }
+        if (line.Length > 0) ReportLine();
+        var stderr = error.ToString();
+        bool wasKilled;
+        lock (killGate) wasKilled = killed;
+        if (proc.ExitCode != 0 && wasKilled)
+            throw new OperationCanceledException(ct);
         if (proc.ExitCode != 0)
             throw new InvalidOperationException($"{command} 失败 (exit {proc.ExitCode}): {stderr.Trim()}");
     }
@@ -1918,6 +2136,7 @@ internal static class WslcCli
         var stat = new StatInfo
         {
             Container = name,
+            ContainerId = GetJsonString(el, "ID"),
             Cpu = cpuText,
             Mem = memText,
             MemPercent = GetJsonString(el, "MemPerc"),
@@ -1970,6 +2189,7 @@ internal static class WslcCli
         // but preserves internal whitespace).
         int Idx(string caption) => FindColumn(boundaries, headerLine, caption);
 
+        var idIdx = Idx("容器 ID"); if (idIdx < 0) idIdx = Idx("CONTAINER ID");
         var nameIdx = Idx("名称"); if (nameIdx < 0) nameIdx = Idx("NAME");
         var cpuIdx = Idx("CPU 百分比"); if (cpuIdx < 0) cpuIdx = Idx("CPU %");
         var memIdx = Idx("最大用量/限制"); if (memIdx < 0) memIdx = Idx("MEM USAGE / LIMIT");
@@ -1993,6 +2213,7 @@ internal static class WslcCli
             result.Add(new StatInfo
             {
                 Container = cells[nameIdx],
+                ContainerId = idIdx >= 0 && cells.Count > idIdx ? cells[idIdx] : "",
                 Cpu = cpuIdx >= 0 && cells.Count > cpuIdx ? cells[cpuIdx] : "",
                 Mem = memIdx >= 0 && cells.Count > memIdx ? cells[memIdx] : "",
                 MemPercent = memPctIdx >= 0 && cells.Count > memPctIdx ? cells[memPctIdx] : "",

@@ -1,5 +1,6 @@
 using System.Collections.ObjectModel;
 using System.Globalization;
+using System.Threading;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using Microsoft.UI.Xaml.Controls;
@@ -20,7 +21,7 @@ namespace wslcUI.ViewModels;
 /// <para>
 /// ⚠️ 事件流是**永不结束**的长驻进程（实测：带 --since 也不自行退出，
 /// 退出码 124 = 被 timeout 杀），所以：① 绝不 ReadToEndAsync；
-/// ② 离开本页必须 <see cref="Stop"/>，否则会留下一个常驻 wslc 进程。
+/// ② 窗口关闭时必须 <see cref="Stop"/>，否则会留下一个常驻 wslc 进程。
 /// 详见 <see cref="EventStreamService"/> 类注释。
 /// </para>
 ///
@@ -46,7 +47,7 @@ public sealed partial class ActivityViewModel : ObservableObject
     /// 用户手动点「刷新」就能反映到列表里（经验来自 wslstack 的 events→forceLists）。
     /// 回调可能来自后台线程，订阅方自行负责 marshal。
     /// </summary>
-    public event EventHandler? EngineEventSeen;
+    public event EventHandler<ContainerEvent>? EngineEventSeen;
 
     /// <summary>全部事件的主列表（环形上限内，最新在前）。过滤只影响 <see cref="VisibleEvents"/>。</summary>
     [ObservableProperty] public partial ObservableCollection<ContainerEvent> Events { get; set; } = new();
@@ -91,9 +92,7 @@ public sealed partial class ActivityViewModel : ObservableObject
     {
         get
         {
-            var state = IsEventStreamRunning
-                ? (IsPaused ? "已暂停（事件流继续）" : "监听中")
-                : (Events.Count > 0 ? "已停止" : "未开始监听");
+            var state = IsEventStreamRunning && IsPaused ? "已暂停（事件流继续）" : _streamStateText;
             var text = Events.Count > 0 ? $"{state} · 共 {Events.Count} 条" : state;
             if (!string.IsNullOrWhiteSpace(FilterText) && Events.Count > 0)
                 text += $" · 匹配 {VisibleEvents.Count} 条";
@@ -102,7 +101,7 @@ public sealed partial class ActivityViewModel : ObservableObject
     }
 
     /// <summary>开始/停止按钮的文案（随运行状态切换）。</summary>
-    public string EventStreamButtonText => IsEventStreamRunning ? "停止监听" : "开始监听";
+    public string EventStreamButtonText => _retry?.IsRequested == true ? "停止监听" : "开始监听";
 
     // 事件列表的环形上限：长驻监听下无界增长会吃爆内存。
     private const int MaxEvents = 500;
@@ -115,19 +114,28 @@ public sealed partial class ActivityViewModel : ObservableObject
     /// null —— 必须提前存住 UI 队列才能把事件 marshal 回去。
     /// </summary>
     private Microsoft.UI.Dispatching.DispatcherQueue? _uiQueue;
+    private int _generation;
+    private EventStreamRetryCoordinator? _retry;
+    private CancellationTokenSource? _attemptCancellation;
+    private string? _since;
+    private Exception? _lastStartError;
+    private string _streamStateText = "未开始监听";
+    private EventHandler<ContainerEvent>? _onEvent;
+    private EventHandler<string>? _onError;
+    private EventHandler<int>? _onExit;
 
-    /// <summary>开始/停止事件流。进活动页自动开始，离开自动停止。</summary>
+    /// <summary>用户可显式开始/停止全局事件流；切换页面不改变此选择。</summary>
     [RelayCommand]
     private void ToggleEventStream()
     {
-        if (_eventStream.IsRunning) Stop();
+        if (_retry?.IsRequested == true) Stop();
         else Start();
     }
 
-    /// <summary>启动事件流（幂等）。由外壳在进入活动页时调用。</summary>
+    /// <summary>启动事件流（幂等）。由外壳在窗口首次激活时调用。</summary>
     public void Start(string? since = null)
     {
-        if (_eventStream.IsRunning) return;
+        if (_retry?.IsRequested == true) return;
 
         // 事件回调在后台线程，必须先抓住 UI 队列（见 _uiQueue 注释）。
         _uiQueue ??= Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread();
@@ -138,55 +146,149 @@ public sealed partial class ActivityViewModel : ObservableObject
             return;
         }
 
-        // 先解绑再绑定：意外退出路径（OnExited）只把 IsEventStreamRunning 置 false、
-        // 并不解绑，这里若直接 += 就给同一个事件挂了第二个处理器 ——
-        // 活动流每行重复出现，而且每重启一次再多泄漏一个订阅。
-        _eventStream.EventReceived -= OnEventReceived;
-        _eventStream.ErrorReceived -= OnStreamError;
-        _eventStream.Exited -= OnExited;
-        _eventStream.EventReceived += OnEventReceived;
-        _eventStream.ErrorReceived += OnStreamError;
-        _eventStream.Exited += OnExited;
-        try
-        {
-            _eventStream.Start(since);
-            // 以子进程的真实状态为准：Start 可能因已取消的令牌提前返回。
-            IsEventStreamRunning = _eventStream.IsRunning;
-            if (!IsEventStreamRunning) return;
-            StatusRequested?.Invoke(this, "正在监听容器事件…");
-        }
-        catch (Exception ex)
-        {
-            Stop();
-            ErrorRaised?.Invoke(this, ex);
-        }
+        _since = since;
+        _lastStartError = null;
+        _retry ??= new EventStreamRetryCoordinator(StartAttempt, StopAttempt,
+            (delay, callback) => new RetryTimer(_uiQueue!, delay, callback), OnRetryStatus);
+        _retry.Start();
     }
 
     /// <summary>停止事件流并解绑（幂等，重复调用安全）。</summary>
     public void Stop()
     {
-        _eventStream.EventReceived -= OnEventReceived;
-        _eventStream.ErrorReceived -= OnStreamError;
-        _eventStream.Exited -= OnExited;
+        if (_retry is not null) _retry.Stop();
+        else StopAttempt();
+    }
+
+    private async void StartAttempt(long attempt)
+    {
+        Unsubscribe();
+        _attemptCancellation?.Dispose();
+        var cancellation = new CancellationTokenSource();
+        _attemptCancellation = cancellation;
+        var generation = Interlocked.Increment(ref _generation);
+        // 每轮捕获自己的代号：旧进程排进 UI 队列的回调不能污染新一轮。
+        _onEvent = (_, ev) => OnEventReceived(generation, ev);
+        _onError = (_, message) => OnStreamError(generation, message);
+        _onExit = (_, code) => OnExited(generation, attempt, code);
+        _eventStream.EventReceived += _onEvent;
+        _eventStream.ErrorReceived += _onError;
+        _eventStream.Exited += _onExit;
+        try
+        {
+            await _eventStream.StartAsync(_since, cancellation.Token);
+            if (!cancellation.IsCancellationRequested) _retry?.Started(attempt);
+        }
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
+        catch (Exception ex)
+        {
+            if (generation != Volatile.Read(ref _generation)) return;
+            _lastStartError = ex;
+            _retry?.Failed(attempt, $"启动失败：{ex.Message}");
+        }
+    }
+
+    private void StopAttempt()
+    {
+        Interlocked.Increment(ref _generation);
+        Unsubscribe();
+        var cancellation = _attemptCancellation;
+        _attemptCancellation = null;
+        cancellation?.Cancel();
+        cancellation?.Dispose();
         _eventStream.Stop();
-        IsEventStreamRunning = false;
+    }
+
+    private void OnRetryStatus(EventStreamRetryStatus status)
+    {
+        _streamStateText = status.State switch
+        {
+            EventStreamRetryState.Starting => status.Retry == 0 ? "正在启动监听" : $"正在重试监听（{status.Retry}/{status.MaxRetries}）",
+            EventStreamRetryState.Listening => "监听中",
+            EventStreamRetryState.Waiting => $"监听中断，等待重试（{status.Retry}/{status.MaxRetries}）",
+            EventStreamRetryState.Exhausted => "监听中断，自动重试已结束",
+            _ => "已停止",
+        };
+        IsEventStreamRunning = status.State == EventStreamRetryState.Listening;
+        if (_retry?.IsCurrentStatus(status) != true) return;
         OnPropertyChanged(nameof(ActivitySummary));
+        if (_retry?.IsCurrentStatus(status) != true) return;
+        OnPropertyChanged(nameof(EventStreamButtonText));
+        if (_retry?.IsCurrentStatus(status) != true) return;
+
+        if (status.State == EventStreamRetryState.Waiting)
+            NotifyRequested?.Invoke(this, ($"事件流{status.Reason}；即将第 {status.Retry}/{status.MaxRetries} 次重试。中断期间数据可能滞后。", InfoBarSeverity.Warning));
+        else if (status.State == EventStreamRetryState.Exhausted)
+        {
+            if (_lastStartError is { } ex) ErrorRaised?.Invoke(this, ex);
+            if (_retry?.IsCurrentStatus(status) == true)
+                NotifyRequested?.Invoke(this, ($"事件流{status.Reason}；自动重试已结束（上限 {status.MaxRetries} 次），可手动开始监听。请刷新列表。", InfoBarSeverity.Warning));
+        }
+        else if (status.State == EventStreamRetryState.Listening)
+            StatusRequested?.Invoke(this, status.Retry > 0 ? "事件监听已恢复；中断期间可能漏事件，建议刷新列表。" : "正在监听容器事件…");
+    }
+
+    private sealed class RetryTimer : IDisposable
+    {
+        private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer _timer;
+        private Action? _callback;
+
+        public RetryTimer(Microsoft.UI.Dispatching.DispatcherQueue queue, TimeSpan delay, Action callback)
+        {
+            _callback = callback;
+            _timer = queue.CreateTimer();
+            _timer.Interval = delay;
+            _timer.IsRepeating = false;
+            _timer.Tick += Tick;
+            try { _timer.Start(); }
+            catch
+            {
+                _timer.Tick -= Tick;
+                _callback = null;
+                throw;
+            }
+        }
+
+        private void Tick(Microsoft.UI.Dispatching.DispatcherQueueTimer sender, object args)
+        {
+            var callback = _callback;
+            Dispose();
+            callback?.Invoke();
+        }
+
+        public void Dispose()
+        {
+            _callback = null;
+            _timer.Stop();
+            _timer.Tick -= Tick;
+        }
+    }
+
+    private void Unsubscribe()
+    {
+        if (_onEvent is not null) _eventStream.EventReceived -= _onEvent;
+        if (_onError is not null) _eventStream.ErrorReceived -= _onError;
+        if (_onExit is not null) _eventStream.Exited -= _onExit;
+        _onEvent = null;
+        _onError = null;
+        _onExit = null;
     }
 
     /// <summary>
     /// 事件回调来自后台线程（wslc 进程的 stdout 读取线程），
     /// 必须切回 UI 线程才能动 ObservableCollection。
     /// </summary>
-    private void OnEventReceived(object? sender, ContainerEvent e)
+    private void OnEventReceived(int generation, ContainerEvent e)
     {
+        if (generation != Volatile.Read(ref _generation)) return;
         // 脉冲先于一切状态检查发出：暂停 / 过滤都不应掩盖「引擎发生了事」这一事实，
         // 外壳的自动刷新依赖它。
-        EngineEventSeen?.Invoke(this, EventArgs.Empty);
+        EngineEventSeen?.Invoke(this, e);
 
         var q = _uiQueue;
         if (q is null) return;
-        if (q.HasThreadAccess) AppendEvent(e);
-        else q.TryEnqueue(() => AppendEvent(e));
+        void Append() { if (generation == Volatile.Read(ref _generation)) AppendEvent(e); }
+        if (q.HasThreadAccess) Append(); else q.TryEnqueue(Append);
     }
 
     private void AppendEvent(ContainerEvent e)
@@ -237,25 +339,27 @@ public sealed partial class ActivityViewModel : ObservableObject
         OnPropertyChanged(nameof(ActivitySummary));
     }
 
-    private void OnStreamError(object? sender, string message)
-    {
-        var q = _uiQueue;
-        if (q is null) return;
-        void Show() => NotifyRequested?.Invoke(this,
-            ($"事件流出错：{message}", InfoBarSeverity.Warning));
-        if (q.HasThreadAccess) Show(); else q.TryEnqueue(Show);
-    }
-
-    private void OnExited(object? sender, int exitCode)
+    private void OnStreamError(int generation, string message)
     {
         var q = _uiQueue;
         if (q is null) return;
         void Show()
         {
-            IsEventStreamRunning = false;
-            NotifyRequested?.Invoke(this,
-                ($"事件流已退出（exit {exitCode}）。可点「开始监听」重新开始。",
-                 InfoBarSeverity.Informational));
+            if (generation != Volatile.Read(ref _generation)) return;
+            NotifyRequested?.Invoke(this, ($"事件流出错：{message}", InfoBarSeverity.Warning));
+        }
+        if (q.HasThreadAccess) Show(); else q.TryEnqueue(Show);
+    }
+
+    private void OnExited(int generation, long attempt, int exitCode)
+    {
+        var q = _uiQueue;
+        if (q is null) return;
+        void Show()
+        {
+            if (generation != Volatile.Read(ref _generation)) return;
+            _lastStartError = null;
+            _retry?.Failed(attempt, $"已退出（exit {exitCode}）");
         }
         if (q.HasThreadAccess) Show(); else q.TryEnqueue(Show);
     }

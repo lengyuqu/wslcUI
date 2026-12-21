@@ -1,8 +1,10 @@
 using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
+using System.ComponentModel;
 using System.Globalization;
 using System.Linq;
+using System.Runtime.ExceptionServices;
 using System.Threading;
 using System.Threading.Tasks;
 using CommunityToolkit.Mvvm.ComponentModel;
@@ -39,12 +41,27 @@ public partial class MainViewModel : ObservableObject, IDisposable, IResourceAcc
     private readonly IWslcClient _client;
     private readonly IDialogService? _dialogs;
     private CancellationTokenSource? _opCts;
-    // stats 快照独立取消源：与主操作共享一个 CTS 会让「刷新快照」直接取消
-    // 进行中的主刷新（被取消方还会弹「操作已取消」错误条），违背
-    // 「stats 刷新不波及主流程」的设计意图。
-    private CancellationTokenSource? _statsCts;
+    private readonly CancellationTokenSource _lifetimeCts = new();
+    private long _dashboardGeneration;
     // inspect 链：独立取消源，避免选中快速切换时上一次 inspect 覆盖新选中的 mounts。
     private CancellationTokenSource? _inspectCts;
+    private long _inspectGeneration;
+    private CancellationTokenSource? _logsCts;
+    private long _logsGeneration;
+    private long _containerGeneration;
+    private long _statsRequestGeneration;
+    private int _unverifiedStatsCount;
+    private enum ForegroundOwner { None, Operation, EventRefresh }
+    private ForegroundOwner _foregroundOwner;
+    private object? _pageOwner;
+    private bool _busyTransition;
+    // Projection repair must see an idle resource gate, but may itself raise
+    // synchronous notifications. Deny new claims until those setters finish.
+    private bool _repairingIdleProjections;
+    private bool _suppressBusyNotifications;
+    private bool _disposed;
+    bool IResourceAccess.IsBusy => IsBusy || _foregroundOwner != ForegroundOwner.None ||
+        _pageOwner is not null || _busyTransition || _disposed;
 
     [ObservableProperty] public partial bool IsBusy { get; set; }
     [ObservableProperty] public partial string Status { get; set; } = "就绪";
@@ -189,19 +206,18 @@ public partial class MainViewModel : ObservableObject, IDisposable, IResourceAcc
     [RelayCommand]
     private async Task KillContainerAsync()
     {
-        if (SelectedContainer is null) return;
-        var name = SelectedContainer.Name;
-        if (_dialogs is not null && !await _dialogs.ConfirmAsync(
-                "强制终止容器",
-                $"SIGKILL 不会给 {name} 里的进程清理机会，未落盘的数据会丢失。确定继续？"))
-            return;
-
-        var ct = BeginOp();
-        IsBusy = true;
+        var target = SelectedContainer;
+        if (target is null || !target.IsRunning || !TryBeginOp(out var ct)) return;
+        var name = target.Name;
+        var id = target.Id;
         try
         {
-            await _client.KillContainerAsync(name, null, ct);
-            await RefreshContainersAsync();
+            if (_dialogs is not null && !await _dialogs.ConfirmAsync(
+                    "强制终止容器", $"SIGKILL 不会给 {name} 里的进程清理机会，未落盘的数据会丢失。确定继续？")) return;
+            if (!IsActionTargetValid(target, id) || !target.IsRunning) { Status = "目标已变化，操作未执行"; return; }
+            await _client.KillContainerAsync(id, null, ct);
+            try { await RefreshAfterContainerChangeAsync(ct); }
+            catch (Exception ex) { ShowRefreshFailure(name, ex); return; }
             Status = $"已强制终止 {name}";
             IsInfoBarOpen = false;
         }
@@ -211,25 +227,24 @@ public partial class MainViewModel : ObservableObject, IDisposable, IResourceAcc
         }
         finally
         {
-            IsBusy = false;
+            EndOp();
         }
     }
 
     [RelayCommand]
     private async Task ExportContainerAsync()
     {
-        if (SelectedContainer is null) return;
-        var name = SelectedContainer.Name;
-
-        var path = await PickSavePathAsync($"wslcui-{name}.tar");
-        if (string.IsNullOrEmpty(path)) return;
-
-        var ct = BeginOp();
-        IsBusy = true;
-        Status = $"正在导出 {name}…";
+        var target = SelectedContainer;
+        if (target is null || !TryBeginOp(out var ct)) return;
+        var name = target.Name;
+        var id = target.Id;
         try
         {
-            await _client.ExportContainerAsync(name, path, ct);
+            var path = await PickSavePathAsync($"wslcui-{name}.tar");
+            if (string.IsNullOrEmpty(path)) return;
+            if (!IsActionTargetValid(target, id)) { Status = "目标已变化，操作未执行"; return; }
+            Status = $"正在导出 {name}…";
+            await _client.ExportContainerAsync(id, path, ct);
             ContainerExportPath = path;
             Status = $"已导出到 {path}";
             IsInfoBarOpen = false;
@@ -240,7 +255,7 @@ public partial class MainViewModel : ObservableObject, IDisposable, IResourceAcc
         }
         finally
         {
-            IsBusy = false;
+            EndOp();
         }
     }
 
@@ -280,6 +295,8 @@ public partial class MainViewModel : ObservableObject, IDisposable, IResourceAcc
 
     // --- 派生状态：按钮是否可点（选中 / 输入 / 空闲 的组合）---
     [ObservableProperty] public partial bool CanActOnContainer { get; set; }
+    [ObservableProperty] public partial bool CanStartContainer { get; set; }
+    [ObservableProperty] public partial bool CanStopContainer { get; set; }
     // attach 仅对运行中容器有意义：未运行时容器内无前台进程可附加。
     [ObservableProperty] public partial bool CanAttachContainer { get; set; }
 
@@ -464,8 +481,8 @@ public partial class MainViewModel : ObservableObject, IDisposable, IResourceAcc
         Activity.ErrorRaised += (_, ex) => ShowError(ex);
 
         // 构建页子 VM：忙碌联动全局进度条，其余三件事按壳的统一规则呈现。
-        Build = new BuildViewModel(client);
-        Build.BusyChanged += (_, busy) => IsBusy = busy;
+        Build = new BuildViewModel(client, this);
+        Build.BusyChanged += (sender, busy) => SetPageBusy(sender!, busy);
         Build.StatusRequested += (_, text) => Status = text;
         Build.Succeeded += (_, _) => IsInfoBarOpen = false;
         Build.ErrorRaised += (_, ex) => ShowError(ex);
@@ -483,13 +500,13 @@ public partial class MainViewModel : ObservableObject, IDisposable, IResourceAcc
         // 维护页子 VM：靠 IResourceAccess 只读拿集合，prune 后让壳刷新 ——
         // 集合所有权仍在本类，不存在两份集合打架的可能。
         Maintenance = new MaintenanceViewModel(this, client, dialogs);
-        Maintenance.BusyChanged += (_, busy) => IsBusy = busy;
+        Maintenance.BusyChanged += (sender, busy) => SetPageBusy(sender!, busy);
         Maintenance.StatusRequested += (_, text) => Status = text;
         Maintenance.Succeeded += (_, _) => IsInfoBarOpen = false;
         Maintenance.ErrorRaised += (_, ex) => ShowError(ex);
 
         // 采样子 VM：定时器与历史桶都在它内部；壳只负责把状态栏/提示/错误接回来。
-        Sampling = new StatsSamplingViewModel(client);
+        Sampling = new StatsSamplingViewModel(client, () => Containers);
         Sampling.StatusRequested += (_, text) => Status = text;
         Sampling.NotifyRequested += (_, e) =>
         {
@@ -501,7 +518,7 @@ public partial class MainViewModel : ObservableObject, IDisposable, IResourceAcc
 
         // 网络页子 VM：过滤/排序/选中保持都在基类，这里只接四个上抛通道。
         NetworkPage = new NetworksViewModel(this, client, dialogs);
-        NetworkPage.BusyChanged += (_, busy) => IsBusy = busy;
+        NetworkPage.BusyChanged += (sender, busy) => SetPageBusy(sender!, busy);
         NetworkPage.StatusRequested += (_, text) => Status = text;
         NetworkPage.Succeeded += (_, _) => IsInfoBarOpen = false;
         NetworkPage.ErrorRaised += (_, ex) => ShowError(ex);
@@ -514,7 +531,7 @@ public partial class MainViewModel : ObservableObject, IDisposable, IResourceAcc
 
         // 卷页子 VM：比网络页多一条反向挂载映射（UsedBy），算法在纯函数里。
         VolumePage = new VolumesViewModel(this, client, dialogs);
-        VolumePage.BusyChanged += (_, busy) => IsBusy = busy;
+        VolumePage.BusyChanged += (sender, busy) => SetPageBusy(sender!, busy);
         VolumePage.StatusRequested += (_, text) => Status = text;
         VolumePage.Succeeded += (_, _) => IsInfoBarOpen = false;
         VolumePage.ErrorRaised += (_, ex) => ShowError(ex);
@@ -527,7 +544,7 @@ public partial class MainViewModel : ObservableObject, IDisposable, IResourceAcc
 
         // 镜像页子 VM：六条命令横跨「进」（pull）与「出」（tag / push / login / logout）。
         ImagesPage = new ImagesViewModel(this, client, dialogs);
-        ImagesPage.BusyChanged += (_, busy) => IsBusy = busy;
+        ImagesPage.BusyChanged += (sender, busy) => SetPageBusy(sender!, busy);
         ImagesPage.StatusRequested += (_, text) => Status = text;
         ImagesPage.Succeeded += (_, _) => IsInfoBarOpen = false;
         ImagesPage.ErrorRaised += (_, ex) => ShowError(ex);
@@ -553,9 +570,21 @@ public partial class MainViewModel : ObservableObject, IDisposable, IResourceAcc
 
     // ---------------- 属性变更钩子 ----------------
 
+    protected override void OnPropertyChanging(PropertyChangingEventArgs e)
+    {
+        if (!_suppressBusyNotifications || e.PropertyName != nameof(IsBusy)) base.OnPropertyChanging(e);
+    }
+
+    protected override void OnPropertyChanged(PropertyChangedEventArgs e)
+    {
+        if (!_suppressBusyNotifications || e.PropertyName != nameof(IsBusy)) base.OnPropertyChanged(e);
+    }
+
     partial void OnIsBusyChanged(bool value)
     {
+        if (_suppressBusyNotifications) return;
         RecomputeCanStates();
+        UpdateBulkStates();
         RefreshCommand.NotifyCanExecuteChanged();
         // 维护页的 prune 按钮原先由 CanPrune = !IsBusy 守门。拆成子 VM 后它只看
         // 自己的 IsPruning，会把「主刷新正在进行」漏掉 —— 这里把全局忙碌同步过去，
@@ -564,6 +593,7 @@ public partial class MainViewModel : ObservableObject, IDisposable, IResourceAcc
         NetworkPage.SetGlobalBusy(value);
         VolumePage.SetGlobalBusy(value);
         ImagesPage.SetGlobalBusy(value);
+        Build.SetGlobalBusy(value);
     }
 
     partial void OnIsDetailOpenChanged(bool value) => RecomputeDetailPaneVisible();
@@ -583,77 +613,74 @@ public partial class MainViewModel : ObservableObject, IDisposable, IResourceAcc
     {
         HasSelectedContainer = value is not null;
         LogTarget = value?.Name ?? "";
+        Logs = "";
+        CancelLogs();
+        if (IsLogPaneOpen && value is not null) RequestLogs(value);
         RecomputeCanStates();
         // 曲线目标在没选中 stats 行时回退到容器列表的选中项，所以这里也要跟一次。
         RebuildSparklineTarget();
 
         // 切换选中即取消上一次的 inspect 拉取，避免延迟返回把上一选中
         // 的 Mounts 覆盖到新选中的实例。
+        _inspectGeneration++;
         _inspectCts?.Cancel();
         _inspectCts?.Dispose();
         _inspectCts = null;
 
-        if (value is null) return;
-
-        // 短路同实例重发：Repeated clicks on the same row waste a CLI roundtrip
-        // once Mounts have already been loaded. ReferenceEquals is intentional —
-        // wslc list -a reuses ContainerInfo instances across refreshes
-        // (UpdateContainersInPlace), so an identity check is stable per session.
-        if (ReferenceEquals(_lastInspectTarget, value) && value.MountsLoaded) return;
-        _lastInspectTarget = value;
-
-        _inspectCts = new CancellationTokenSource();
-        // value 是引用捕获；async 续体回到 UI 线程后再按实例身份比对。
-        // fire-and-forget：partial void 不支持 async，所以无法 await。
-        // 失败/取消的处理（含陈旧数据丢弃）在 LoadContainerMountsAsync 内部完成。
-        _ = LoadContainerMountsAsync(value, _inspectCts.Token);
+        if (value is not null && !value.MountsLoaded) RequestInspect(value);
     }
 
-    /// <summary>
-    /// 上一次发起 inspect 的容器实例。仅以引用相等短路，防止 ListView 双绑
-    /// 同实例重发 setter 时重复拉 CLI。MountsLoaded 标志 sticky（RefreshAsync
-    /// 复用实例不重置），所以同实例已查就不再触发。
-    /// </summary>
-    private ContainerInfo? _lastInspectTarget;
+    private bool IsLiveSelected(ContainerInfo target) =>
+        ReferenceEquals(SelectedContainer, target) && Containers.Any(c => ReferenceEquals(c, target));
+
+    private void RequestInspect(ContainerInfo target)
+    {
+        if (!IsLiveSelected(target)) return;
+        _inspectGeneration++;
+        _inspectCts?.Cancel();
+        _inspectCts?.Dispose();
+        _inspectCts = new CancellationTokenSource();
+        var id = target.Id;
+        if (!IsActionTargetValid(target, id))
+        {
+            target.MountsFailed = true;
+            Status = "容器 ID 缺失或不唯一，无法安全读取挂载";
+            VolumePage.RecomputeUsedBy(VolumePage.SelectedItem);
+            return;
+        }
+        target.MountsFailed = false;
+        _ = LoadContainerMountsAsync(target, id, _inspectGeneration, _inspectCts.Token);
+    }
+
+    [RelayCommand]
+    private void RetryContainerMounts()
+    {
+        if (SelectedContainer is { MountsLoaded: false } target) RequestInspect(target);
+    }
 
     /// <summary>
     /// 拉取选中容器的 Mounts 并回填。失败时静默（inspect 是辅助数据，
     /// 不能因它阻塞 UI 主流程），仅 Debug.WriteLine 留痕。
     /// </summary>
-    private async Task LoadContainerMountsAsync(ContainerInfo target, CancellationToken ct)
+    private async Task LoadContainerMountsAsync(ContainerInfo target, string id, long generation, CancellationToken ct)
     {
-        // 提前查一次 list 里的"活"实例，try/catch 两条路径共用 —— 避免重复 O(N) 扫
-        //（#8 微优化）。如果已被 Refresh/外部删除，本方法直接放弃，不写回任何东西。
-        var live = Containers.FirstOrDefault(c => c.Name == target.Name);
-        if (live is null) return;
-
         try
         {
-            var mounts = await _client.InspectContainerAsync(target.Name, ct).ConfigureAwait(true);
-            if (ct.IsCancellationRequested) return;
-
-            // 三道校验防陈旧数据回填：
-            // ① 取消（切换选中 / dispose）——直接丢；
-            // ② 选中的实例已变 ——陈旧，不写；
-            // ③ 列表里该名容器已不存在（已被删除/移除）——陈旧，不写。
-            if (!ReferenceEquals(SelectedContainer, target)) return;
-            live.Mounts = mounts;
-            live.MountsLoaded = true;
-
-            // 容器挂载变了 → 若卷页正显示某卷，反向表可能需要刷新。
-            if (CurrentPage == ResourcePage.Volumes)
-                VolumePage.RecomputeUsedBy(VolumePage.SelectedItem);
+            var mounts = await _client.InspectContainerAsync(id, ct).ConfigureAwait(true);
+            if (ct.IsCancellationRequested || generation != _inspectGeneration || !IsActionTargetValid(target, id)) return;
+            target.Mounts = mounts;
+            target.MountsFailed = false;
+            target.MountsLoaded = true;
+            VolumePage.RecomputeUsedBy(VolumePage.SelectedItem);
         }
-        catch (OperationCanceledException) { /* 切换或 dispose，忽略 */ }
         catch (System.Exception ex)
         {
-            // 仅 debug 留痕（inspect 是辅助数据，不能弹 InfoBar 干扰主流程），
-            // 但要让用户能区分"未挂载"与"查不到"——所以状态栏显示一句简短提示。
             System.Diagnostics.Debug.WriteLine($"[wslcUI] inspect {target.Name} 失败: {ex.Message}");
-            if (!ct.IsCancellationRequested && ReferenceEquals(SelectedContainer, target))
+            if (!ct.IsCancellationRequested && generation == _inspectGeneration && IsActionTargetValid(target, id))
             {
-                live.MountsLoaded = true;
+                target.MountsFailed = true;
                 Status = $"inspect {target.Name} 失败";
+                VolumePage.RecomputeUsedBy(VolumePage.SelectedItem);
             }
         }
     }
@@ -705,8 +732,6 @@ public partial class MainViewModel : ObservableObject, IDisposable, IResourceAcc
         if (value == ResourcePage.Endpoints) Ports.Rebuild();
         // 进活动页开流、离开立刻关流：事件流是**永不退出**的长驻 wslc 进程，
         // 不关就会一直占着一个子进程 + 管道，与统计页的采样同理。
-        if (value == ResourcePage.Events) Activity.Start();
-        else if (Activity.IsEventStreamRunning) Activity.Stop();
         // 离开统计页停采样：后台每 3 秒起一个 wslc 进程，不在该页时纯属浪费。
         if (value != ResourcePage.Stats && Sampling.IsSampling) Sampling.Stop();
         // 切页即清空搜索，避免"上页的过滤条件残留到本页"这种隐形状态。
@@ -742,8 +767,10 @@ public partial class MainViewModel : ObservableObject, IDisposable, IResourceAcc
 
     private void RecomputeCanStates()
     {
-        CanActOnContainer = HasSelectedContainer && !IsBusy;
-        CanAttachContainer = HasSelectedContainer && !IsBusy && SelectedContainer is { IsRunning: true };
+        CanActOnContainer = !IsBusy && SelectedContainer is { } target && IsActionTargetValid(target, target.Id);
+        CanStartContainer = CanActOnContainer && SelectedContainer is { IsStopped: true };
+        CanStopContainer = CanActOnContainer && SelectedContainer is { IsRunning: true };
+        CanAttachContainer = CanActOnContainer && SelectedContainer is { IsRunning: true };
 
         OnPropertyChanged(nameof(HasSelection));
     }
@@ -944,19 +971,164 @@ public partial class MainViewModel : ObservableObject, IDisposable, IResourceAcc
 
     // ---------------- 操作基础设施 ----------------
 
-    /// <summary>开始一次新操作：取消上一次未完成的操作，并返回本次的取消令牌。</summary>
-    private CancellationToken BeginOp()
+    private void SetPageBusy(object owner, bool busy)
     {
-        _opCts?.Cancel();
-        _opCts = new CancellationTokenSource();
-        return _opCts.Token;
+        if (_disposed) return;
+        if (_busyTransition || _repairingIdleProjections)
+        {
+            if (busy) throw new InvalidOperationException("已有操作正在进行。");
+            return;
+        }
+        if (busy)
+        {
+            if (((IResourceAccess)this).IsBusy)
+                throw new InvalidOperationException("已有操作正在进行。");
+            _pageOwner = owner;
+            EnterBusy(() => _pageOwner = null);
+        }
+        else if (ReferenceEquals(_pageOwner, owner))
+        {
+            ExitBusy(() => _pageOwner = null);
+        }
     }
 
-    /// <summary>当前操作的取消令牌（供内部子刷新使用）。</summary>
-    private CancellationToken CurrentToken => _opCts?.Token ?? CancellationToken.None;
+    // Property notifications are synchronous and may both throw and reenter. Keep
+    // the real access gate closed until the claim and observable value agree.
+    private void EnterBusy(Action releaseClaim)
+    {
+        _busyTransition = true;
+        try
+        {
+            IsBusy = true;
+        }
+        catch
+        {
+            releaseClaim();
+            ResetBusyValue();
+            _busyTransition = false;
+            RepairIdleProjections(full: true);
+            throw;
+        }
+        finally
+        {
+            _busyTransition = false;
+        }
+    }
+
+    private void ExitBusy(Action releaseClaim)
+    {
+        ExceptionDispatchInfo? failure = null;
+        _busyTransition = true;
+        try
+        {
+            releaseClaim();
+            if (!_disposed)
+            {
+                try { IsBusy = false; }
+                catch (Exception ex)
+                {
+                    failure = ExceptionDispatchInfo.Capture(ex);
+                    ResetBusyValue();
+                }
+            }
+        }
+        finally
+        {
+            _busyTransition = false;
+        }
+        var repairFailure = RepairIdleProjections(full: failure is not null);
+        (failure ?? repairFailure)?.Throw();
+    }
+
+    private void ResetBusyValue()
+    {
+        try { IsBusy = false; }
+        catch
+        {
+            // PropertyChanging can abort the generated setter before the backing
+            // field is written. Force just this value down without callbacks.
+            _suppressBusyNotifications = true;
+            try { IsBusy = false; }
+            finally { _suppressBusyNotifications = false; }
+        }
+    }
+
+    private ExceptionDispatchInfo? RepairIdleProjections(bool full)
+    {
+        ExceptionDispatchInfo? failure = null;
+        void TryRepair(Action action)
+        {
+            // Disposal may occur synchronously during an earlier notification.
+            if (((IResourceAccess)this).IsBusy) return;
+            try { action(); }
+            catch (Exception ex) { failure ??= ExceptionDispatchInfo.Capture(ex); }
+        }
+
+        _repairingIdleProjections = true;
+        try
+        {
+            if (full)
+            {
+                TryRepair(RecomputeCanStates);
+                TryRepair(UpdateBulkStates);
+                TryRepair(() => RefreshCommand.NotifyCanExecuteChanged());
+                TryRepair(() => Maintenance.SetGlobalBusy(false));
+                TryRepair(() => NetworkPage.SetGlobalBusy(false));
+                TryRepair(() => VolumePage.SetGlobalBusy(false));
+            }
+            // These also consult IResourceAccess.IsBusy and therefore must be
+            // recomputed after the transition gate itself has been released.
+            TryRepair(() => ImagesPage.SetGlobalBusy(false));
+            TryRepair(() => Build.SetGlobalBusy(false));
+        }
+        finally
+        {
+            _repairingIdleProjections = false;
+        }
+        return failure;
+    }
+
+    private bool TryBeginOp(out CancellationToken ct)
+    {
+        ct = default;
+        if (_repairingIdleProjections || ((IResourceAccess)this).IsBusy) return false;
+        _opCts = new CancellationTokenSource();
+        ct = _opCts.Token;
+        _foregroundOwner = ForegroundOwner.Operation;
+        EnterBusy(ReleaseOperation);
+        return true;
+    }
+
+    private void ReleaseOperation()
+    {
+        _opCts?.Dispose();
+        _opCts = null;
+        _foregroundOwner = ForegroundOwner.None;
+    }
+
+    private void EndOp()
+    {
+        if (_busyTransition || _foregroundOwner != ForegroundOwner.Operation) return;
+        ExitBusy(ReleaseOperation);
+    }
+
+    public bool TryBeginEventRefresh()
+    {
+        if (_repairingIdleProjections || ((IResourceAccess)this).IsBusy) return false;
+        _foregroundOwner = ForegroundOwner.EventRefresh;
+        EnterBusy(() => _foregroundOwner = ForegroundOwner.None);
+        return true;
+    }
+
+    public void EndEventRefresh()
+    {
+        if (_busyTransition || _foregroundOwner != ForegroundOwner.EventRefresh) return;
+        ExitBusy(() => _foregroundOwner = ForegroundOwner.None);
+    }
 
     private void ShowError(System.Exception ex)
     {
+        if (_disposed) return;
         string msg;
         InfoBarSeverity severity;
         if (ex is OperationCanceledException)
@@ -995,14 +1167,15 @@ public partial class MainViewModel : ObservableObject, IDisposable, IResourceAcc
     /// </summary>
     private void MergeStatsIntoContainers()
     {
-        var map = new Dictionary<string, StatInfo>(StringComparer.OrdinalIgnoreCase);
+        var map = new Dictionary<ContainerInfo, StatInfo>();
         foreach (var s in Stats)
         {
-            if (!string.IsNullOrEmpty(s.Container)) map.TryAdd(s.Container, s);
+            var container = ResolveStatsContainer(s);
+            if (container is not null) map.TryAdd(container, s);
         }
         foreach (var c in Containers)
         {
-            if (map.TryGetValue(c.Name, out var s))
+            if (map.TryGetValue(c, out var s))
             {
                 c.Cpu = s.Cpu;
                 c.Mem = s.Mem;
@@ -1024,24 +1197,48 @@ public partial class MainViewModel : ObservableObject, IDisposable, IResourceAcc
         }
     }
 
-    /// <summary>
-    /// 刷新容器的就地合并：按 Name（大小写不敏感）复用既有实例并更新字段，
-    /// 新增的追加、消失的移除。调用方随后调用 ApplyFilter 重建过滤视图。
-    /// </summary>
-    private void UpdateContainersInPlace(IReadOnlyList<ContainerInfo> fresh)
+    private ContainerInfo? ResolveStatsContainer(StatInfo stat)
     {
-        var existing = new Dictionary<string, ContainerInfo>(StringComparer.OrdinalIgnoreCase);
-        foreach (var c in Containers) existing.TryAdd(c.Name, c);
+        if (string.IsNullOrWhiteSpace(stat.Container) || string.IsNullOrWhiteSpace(stat.ContainerId)) return null;
+        var names = Containers.Where(c => string.Equals(c.Name, stat.Container, StringComparison.OrdinalIgnoreCase))
+            .Take(2).ToArray();
+        var ids = Containers.Where(c => ContainerIdsMatch(c.Id, stat.ContainerId)).Take(2).ToArray();
+        return names.Length == 1 && ids.Length == 1 && ReferenceEquals(names[0], ids[0]) ? names[0] : null;
+    }
 
-        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var f in fresh)
+    /// <summary>
+    /// 两次列表的名称和可信 ID 一致，且无同快照 ID 歧义时才复用对象。
+    /// ID 为空、过短或冲突均当作身份变化，绝不继承旧对象的挂载及采样。
+    /// </summary>
+    internal void UpdateContainersInPlace(IReadOnlyList<ContainerInfo> fresh)
+    {
+        var oldIds = Containers.Select(c => (Item: c, Id: c.Id)).ToArray();
+        var existing = Containers.GroupBy(c => c.Name, StringComparer.Ordinal)
+            .ToDictionary(g => g.Key, g => g.ToList(), StringComparer.Ordinal);
+        var incoming = fresh.Where(c => !string.IsNullOrEmpty(c.Name))
+            .GroupBy(c => c.Name, StringComparer.Ordinal).ToList();
+        var retained = new HashSet<ContainerInfo>();
+        var additions = new List<ContainerInfo>();
+
+        foreach (var group in incoming)
         {
-            if (string.IsNullOrEmpty(f.Name)) continue;
-            seen.Add(f.Name);
-            if (existing.TryGetValue(f.Name, out var cur))
+            var f = group.First();
+            var oldGroup = existing.GetValueOrDefault(f.Name);
+            var cur = oldGroup?.Count == 1 ? oldGroup[0] : null;
+            var trusted = group.Count() == 1 && cur is not null && ContainerIdsMatch(cur.Id, f.Id)
+                && !fresh.Any(other => !ReferenceEquals(other, f) &&
+                    string.Equals(other.Name, f.Name, StringComparison.OrdinalIgnoreCase))
+                && !oldIds.Any(other => !ReferenceEquals(other.Item, cur) &&
+                    (ContainerIdsMatch(other.Id, cur.Id) || ContainerIdsMatch(other.Id, f.Id)))
+                && !fresh.Any(other => !ReferenceEquals(other, f) &&
+                    (ContainerIdsMatch(other.Id, cur.Id) || ContainerIdsMatch(other.Id, f.Id)));
+
+            if (trusted)
             {
-                // INPC 属性：值变化时会自动通知行模板与详情面板。
-                cur.Id = f.Id;
+                retained.Add(cur!);
+                // 较短的后续快照不能抹掉已验证的更长身份见证，否则
+                // full-A → short → full-B 会把不同容器误认为同一个。
+                if (f.Id.Length > cur!.Id.Length) cur.Id = f.Id;
                 cur.Image = f.Image;
                 cur.Status = f.Status;
                 cur.Ports = f.Ports;
@@ -1049,29 +1246,68 @@ public partial class MainViewModel : ObservableObject, IDisposable, IResourceAcc
             }
             else
             {
-                Containers.Add(f);
-                // 同步登记进 existing：若本次快照里出现同名重复行（CLI 输出异常），
-                // 第二行会命中复用分支而不是再次 Add 造成列表重复。
-                existing[f.Name] = f;
+                // list 只负责元数据，不信任其对象上可能残留的按需 inspect/stats。
+                // 完全同名重复行仅显示一个无身份的占位行，不能任选首个 ID 操作或
+                // 关联统计；不同大小写的同名行保留，并由身份守卫共同判为歧义。
+                additions.Add(new ContainerInfo
+                {
+                    // 折叠同名行前，先对原始快照中的所有 ID 判重；否则
+                    // [web:A, web:B, db:A] 会让 db 的重复 ID 被占位行掩盖。
+                    Name = f.Name, Id = group.Count() == 1 && fresh.Count(other => ContainerIdsMatch(other.Id, f.Id)) == 1 ? f.Id : "", Image = f.Image, Status = f.Status,
+                    Ports = f.Ports, CreatedAt = f.CreatedAt,
+                });
             }
         }
 
-        // 用倒序移除，避免 Remove 时索引位移。
-        for (var i = Containers.Count - 1; i >= 0; i--)
+        var removed = Containers.Where(c => !retained.Contains(c)).ToList();
+        var invalidNames = removed.Select(c => c.Name).Concat(additions.Select(c => c.Name))
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        if (invalidNames.Count > 0)
         {
-            if (!seen.Contains(Containers[i].Name))
-                Containers.RemoveAt(i);
+            _containerGeneration++;
+            if (SelectedContainer is not null && removed.Contains(SelectedContainer)) SelectedContainer = null;
+
+            // 先从视图移除旧引用，让 ListView 同步清理 SelectedItems；不能只清名称集合。
+            foreach (var old in removed) FilteredContainers.Remove(old);
+            SetBulkSelection(SelectedNames.Where(name => !invalidNames.Contains(name)).ToArray());
+            foreach (var name in invalidNames) Sampling.ForgetContainer(name);
+            Stats = new ObservableCollection<StatInfo>(Stats.Where(s => !invalidNames.Contains(s.Container) &&
+                !oldIds.Any(old => removed.Contains(old.Item) &&
+                    (ContainerIdsMatch(old.Id, s.Container) || ContainerIdsMatch(old.Id, s.ContainerId)))));
+        }
+
+        foreach (var old in removed) Containers.Remove(old);
+        foreach (var added in additions) Containers.Add(added);
+
+        // 主刷新后面还有多个 await；身份与反查必须在列表合并的同一同步阶段失效。
+        if (invalidNames.Count > 0)
+        {
+            // A newly added name can make an otherwise retained row ambiguous
+            // (e.g. web and WEB). Revalidate against the complete new list.
+            var verified = Stats.Where(s => ResolveStatsContainer(s) is not null).ToArray();
+            if (verified.Length != Stats.Count)
+                Stats = new ObservableCollection<StatInfo>(verified);
+            RebuildContainerView();
+            VolumePage.RecomputeUsedBy(VolumePage.SelectedItem);
+            UpdateDashboardSummary();
+            RecomputeCanStates();
+            UpdateBulkStates();
         }
     }
 
+    internal static bool ContainerIdsMatch(string? left, string? right) => ContainerIdMatcher.Matches(left, right);
+
     /// <summary>
     /// 把「当前该画哪个容器」告诉采样子 VM：优先统计页选中的行，回退到容器列表
-    /// 的选中项（与拆分前的取值顺序一致）。目标没变时子 VM 会自己跳过重画。
+    /// 的选中项，并在每次同步时复验目标身份。
     /// </summary>
-    private void RebuildSparklineTarget() =>
-        Sampling.SetTarget(StatsPage.SelectedItem?.Container is { Length: > 0 } stat
-            ? stat
-            : SelectedContainer?.Name);
+    private void RebuildSparklineTarget()
+    {
+        if (StatsPage.SelectedItem is { Container.Length: > 0 } stat)
+            Sampling.SetTarget(stat.Container, stat.ContainerId);
+        else
+            Sampling.SetTarget(SelectedContainer?.Name, SelectedContainer?.Id);
+    }
 
     private void RebuildContainerView()
     {
@@ -1129,33 +1365,11 @@ public partial class MainViewModel : ObservableObject, IDisposable, IResourceAcc
     /// </summary>
     private async Task RefreshAllAsync()
     {
-        var ct = BeginOp();
-        IsBusy = true;
-        Status = "刷新中…";
+        if (!TryBeginOp(out var ct)) return;
         try
         {
-            var containers = await _client.ListContainersAsync(ct);
-            // 就地合并（按 Name 复用实例），而不是整体替换集合：
-            // ① SelectedContainer 实例保持有效，选中与详情面板不断档；
-            // ② 行/详情绑定靠 ContainerInfo 的 INPC 实时刷新。
-            UpdateContainersInPlace(containers);
-
-            var images = await _client.ListImagesAsync(ct);
-            Images = new ObservableCollection<ImageInfo>(images);
-
-            var networks = await _client.ListNetworksAsync(ct);
-            Networks = new ObservableCollection<NetworkInfo>(networks);
-
-            var volumes = await _client.ListVolumesAsync(ct);
-            Volumes = new ObservableCollection<VolumeInfo>(volumes);
-
-            RebuildContainerView();
-            Maintenance.Recompute();
-            Ports.Rebuild();
-            UpdateBulkStates();
-            // 概览页计数卡跟着集合走：RefreshAsync 是全量刷新，这里重算一次最省事。
-            UpdateDashboardSummary();
-
+            Status = "刷新中…";
+            await RefreshAllCoreAsync(ct);
             Status = $"已加载 {Containers.Count} 容器 / {Images.Count} 镜像 / {Networks.Count} 网络 / {Volumes.Count} 卷";
             IsInfoBarOpen = false;
         }
@@ -1165,133 +1379,156 @@ public partial class MainViewModel : ObservableObject, IDisposable, IResourceAcc
         }
         finally
         {
-            IsBusy = false;
+            EndOp();
         }
     }
 
-    [RelayCommand]
-    private async Task StartAsync()
+    private async Task RefreshAllCoreAsync(CancellationToken ct)
     {
-        if (SelectedContainer is null) return;
-        var name = SelectedContainer.Name;
-        var ct = BeginOp();
-        IsBusy = true;
-        Status = $"启动 {name} …";
+        await RefreshContainersAsync(ct);
+        await RefreshImagesAsync(ct);
+        await RefreshNetworksAsync(ct);
+        await RefreshVolumesAsync(ct);
+        Maintenance.Recompute();
+        Ports.Rebuild();
+        UpdateDashboardSummary();
+    }
+
+    private bool HasSafeContainerIdentity(ContainerInfo target, string id) =>
+        !_disposed && !string.IsNullOrWhiteSpace(target.Name) &&
+        Containers.Any(c => ReferenceEquals(c, target)) && ContainerIdsMatch(target.Id, id) &&
+        !Containers.Any(c => !ReferenceEquals(c, target) &&
+            (string.Equals(c.Name, target.Name, StringComparison.OrdinalIgnoreCase) || ContainerIdsMatch(c.Id, id)));
+
+    private bool IsActionTargetValid(ContainerInfo target, string id) =>
+        IsLiveSelected(target) && HasSafeContainerIdentity(target, id);
+
+    private void ShowRefreshFailure(string target, Exception ex)
+    {
+        Status = $"{target} 操作已成功，但刷新失败";
+        InfoMessage = $"操作已成功，但刷新失败：{ex.Message}。请手动刷新。";
+        InfoSeverity = InfoBarSeverity.Warning;
+        IsInfoBarOpen = true;
+    }
+
+    private async Task RefreshAfterContainerChangeAsync(CancellationToken ct)
+    {
+        await RefreshContainersAsync(ct);
+        await RefreshVolumesAsync(ct);
+        await RefreshStatsCoreAsync(ct);
+        Maintenance.Recompute();
+        Ports.Rebuild();
+        UpdateDashboardSummary();
+    }
+
+    private async Task RunContainerOperationAsync(string label, Func<ContainerInfo, bool> applicable,
+        Func<string, CancellationToken, Task> operation, bool confirm = false)
+    {
+        var target = SelectedContainer;
+        if (target is null || !applicable(target) || !IsActionTargetValid(target, target.Id) || !TryBeginOp(out var ct)) return;
+        var name = target.Name;
+        var id = target.Id;
         try
         {
-            await _client.StartAsync(name, ct);
-            await RefreshAllAsync();
+            if (confirm && _dialogs is not null && !await _dialogs.ConfirmAsync("删除容器",
+                $"确定删除容器「{name}」吗？此操作不可撤销，相关数据将一并移除。")) return;
+            if (!IsActionTargetValid(target, id) || !applicable(target))
+            { Status = "容器身份或状态已变化，操作未执行"; return; }
+            Status = $"{label} {name} …";
+            Exception? operationError = null;
+            try { await operation(id, ct); }
+            catch (Exception ex) { operationError = ex; }
+            // CLI 报错或取消不能证明变更未发生。即使本次令牌已取消，也要用
+            // 独立令牌尝试重新读取，避免残留旧容器及危险按钮。
+            Exception? refreshError = null;
+            if (!_disposed)
+            {
+                try { await RefreshAfterContainerChangeAsync(CancellationToken.None); }
+                catch (Exception ex) { refreshError = ex; }
+            }
+            if (_disposed) return;
+            if (operationError is not null)
+            {
+                ShowError(operationError);
+                if (refreshError is not null)
+                {
+                    Status += "，刷新失败";
+                    InfoMessage += $"\n刷新失败：{refreshError.Message}。请手动刷新。";
+                    if (operationError is OperationCanceledException) InfoSeverity = InfoBarSeverity.Warning;
+                }
+                return;
+            }
+            if (refreshError is not null) { ShowRefreshFailure(name, refreshError); return; }
+            Status = $"已{label} {name}";
+            IsInfoBarOpen = false;
         }
-        catch (System.Exception ex)
-        {
-            ShowError(ex);
-        }
-        finally
-        {
-            IsBusy = false;
-        }
+        catch (Exception ex) { ShowError(ex); }
+        finally { EndOp(); }
     }
 
     [RelayCommand]
-    private async Task StopAsync()
+    private Task StartAsync() => RunContainerOperationAsync("启动", c => c.IsStopped, _client.StartAsync);
+
+    [RelayCommand]
+    private Task StopAsync() => RunContainerOperationAsync("停止", c => c.IsRunning, _client.StopAsync);
+
+    [RelayCommand]
+    private Task RestartAsync() => RunContainerOperationAsync("重启", c => c.IsRunning || c.IsStopped, _client.RestartAsync);
+
+    [RelayCommand]
+    private Task DeleteContainerAsync() => RunContainerOperationAsync("删除", _ => true, _client.DeleteContainerAsync, true);
+    partial void OnIsLogPaneOpenChanged(bool value)
     {
-        if (SelectedContainer is null) return;
-        var name = SelectedContainer.Name;
-        var ct = BeginOp();
-        IsBusy = true;
-        Status = $"停止 {name} …";
-        try
-        {
-            await _client.StopAsync(name, ct);
-            await RefreshAllAsync();
-        }
-        catch (System.Exception ex)
-        {
-            ShowError(ex);
-        }
-        finally
-        {
-            IsBusy = false;
-        }
+        if (!value) CancelLogs();
+        else if (SelectedContainer is { } target) RequestLogs(target);
     }
 
     [RelayCommand]
-    private async Task RestartAsync()
+    private void ShowLogs()
     {
         if (SelectedContainer is null) return;
-        var name = SelectedContainer.Name;
-        var ct = BeginOp();
-        IsBusy = true;
-        Status = $"重启 {name} …";
-        try
-        {
-            // wslc restart（2.9.12+）：运行中的重启、未运行的直接启动
-            await _client.RestartAsync(name, ct);
-            await RefreshAllAsync();
-        }
-        catch (System.Exception ex)
-        {
-            ShowError(ex);
-        }
-        finally
-        {
-            IsBusy = false;
-        }
+        if (IsLogPaneOpen) RequestLogs(SelectedContainer);
+        else IsLogPaneOpen = true;
     }
 
-    [RelayCommand]
-    private async Task DeleteContainerAsync()
+    private void CancelLogs()
     {
-        if (SelectedContainer is null) return;
-        var name = SelectedContainer.Name;
-        if (_dialogs is not null &&
-            !await _dialogs.ConfirmAsync("删除容器", $"确定删除容器「{name}」吗？此操作不可撤销，相关数据将一并移除。"))
+        _logsGeneration++;
+        _logsCts?.Cancel();
+        _logsCts?.Dispose();
+        _logsCts = null;
+    }
+
+    private void RequestLogs(ContainerInfo target)
+    {
+        if (!IsLogPaneOpen || !IsLiveSelected(target)) return;
+        CancelLogs();
+        Logs = "";
+        var id = target.Id;
+        if (!IsActionTargetValid(target, id))
+        {
+            Logs = "容器 ID 缺失或不唯一，无法安全读取日志。请刷新后重试。";
+            Status = "无法安全读取容器日志";
             return;
-
-        var ct = BeginOp();
-        IsBusy = true;
-        Status = $"删除容器 {name} …";
-        try
-        {
-            await _client.DeleteContainerAsync(name, ct);
-            SelectedContainer = null;
-            await RefreshAllAsync();
         }
-        catch (System.Exception ex)
-        {
-            ShowError(ex);
-        }
-        finally
-        {
-            IsBusy = false;
-        }
+        _logsCts = new CancellationTokenSource();
+        _ = LoadLogsAsync(target, id, _logsGeneration, _logsCts.Token);
     }
-    [RelayCommand]
-    private async Task ShowLogsAsync()
+
+    private async Task LoadLogsAsync(ContainerInfo target, string id, long generation, CancellationToken ct)
     {
-        if (SelectedContainer is null) return;
-        // await 前捕获：等待期间用户切换选中项会让后续 SelectedContainer.Name
-        // 指向别的容器，日志标题与内容对不上。
-        var name = SelectedContainer.Name;
-        var ct = BeginOp();
-        IsBusy = true;
-        Status = $"读取 {name} 日志 …";
         try
         {
-            LogTarget = name;
-            Logs = await _client.GetLogsAsync(name, ct);
-            // 载入后自动展开抽屉：用户点「日志」就是想看内容，不该再点一次。
-            IsLogPaneOpen = true;
-            Status = $"{name} 日志已加载";
+            var logs = await _client.GetLogsAsync(id, ct);
+            if (ct.IsCancellationRequested || generation != _logsGeneration || !IsLogPaneOpen || !IsActionTargetValid(target, id)) return;
+            Logs = logs;
+            Status = $"{target.Name} 日志已加载";
             IsInfoBarOpen = false;
         }
         catch (System.Exception ex)
         {
-            ShowError(ex);
-        }
-        finally
-        {
-            IsBusy = false;
+            if (!ct.IsCancellationRequested && generation == _logsGeneration && IsLogPaneOpen && IsActionTargetValid(target, id))
+                ShowError(ex);
         }
     }
 
@@ -1302,22 +1539,21 @@ public partial class MainViewModel : ObservableObject, IDisposable, IResourceAcc
     /// </summary>
     public async Task RefreshStatsAsync()
     {
-        // 独立取消链：只取消上一次 stats 快照，不动主刷新。
-        _statsCts?.Cancel();
-        _statsCts = new CancellationTokenSource();
-        var ct = _statsCts.Token;
-        IsBusy = true;
-        Status = "读取资源统计…";
+        if (!TryBeginOp(out var ct)) return;
         try
         {
-            // Stats 是一次性快照，刻意不并入主 RefreshCommand（避免潜在卡顿波及主刷新）。
-            var stats = await _client.GetStatsAsync(ct);
-            Stats = new ObservableCollection<StatInfo>(stats);
-            RebuildContainerView();
-            // 快照换了，概览页的 CPU 合计与性能表要同步。
-            UpdateDashboardSummary();
-            Status = $"已加载 {Stats.Count} 个容器的资源统计";
-            IsInfoBarOpen = false;
+            Status = "读取资源统计…";
+            if (await RefreshStatsCoreAsync(ct))
+            {
+                Status = $"已加载 {Stats.Count} 个容器的资源统计";
+                if (_unverifiedStatsCount > 0)
+                {
+                    InfoMessage = $"另有 {_unverifiedStatsCount} 行统计无法与当前容器身份核对，已忽略；请刷新容器列表后重试。";
+                    InfoSeverity = InfoBarSeverity.Warning;
+                    IsInfoBarOpen = true;
+                }
+                else IsInfoBarOpen = false;
+            }
         }
         catch (System.Exception ex)
         {
@@ -1325,7 +1561,33 @@ public partial class MainViewModel : ObservableObject, IDisposable, IResourceAcc
         }
         finally
         {
-            IsBusy = false;
+            EndOp();
+        }
+    }
+
+    private async Task<bool> RefreshStatsCoreAsync(CancellationToken ct)
+    {
+        var generation = _containerGeneration;
+        var request = ++_statsRequestGeneration;
+        try
+        {
+            var stats = await _client.GetStatsAsync(ct);
+            if (_disposed || ct.IsCancellationRequested || generation != _containerGeneration || request != _statsRequestGeneration) return false;
+            // 重复名称或 ID 的统计行全部拒绝，而不是选第一条或重复累计。
+            // 同名但 ID 缺失/不匹配的行也意味着来源快照有歧义。
+            var verified = stats.Where(stat => ResolveStatsContainer(stat) is not null &&
+                stats.Count(other => string.Equals(other.Container, stat.Container, StringComparison.OrdinalIgnoreCase) ||
+                    ContainerIdsMatch(other.ContainerId, stat.ContainerId)) == 1).ToArray();
+            _unverifiedStatsCount = stats.Count - verified.Length;
+            Stats = new ObservableCollection<StatInfo>(verified);
+            RebuildContainerView();
+            UpdateDashboardSummary();
+            return true;
+        }
+        catch when (_disposed || ct.IsCancellationRequested || generation != _containerGeneration || request != _statsRequestGeneration)
+        {
+            // 忽略已经失效的旧请求及其错误。
+            return false;
         }
     }
 
@@ -1380,12 +1642,16 @@ public partial class MainViewModel : ObservableObject, IDisposable, IResourceAcc
     [RelayCommand]
     private async Task RefreshDashboardAsync()
     {
+        if (_disposed) return;
+        var generation = ++_dashboardGeneration;
+        var ct = _lifetimeCts.Token;
         UpdateDashboardSummary();
 
         // ---- 引擎健康（wslc system info）----
         try
         {
-            var info = await _client.GetSystemInfoAsync(CancellationToken.None);
+            var info = await _client.GetSystemInfoAsync(ct);
+            if (_disposed || ct.IsCancellationRequested || generation != _dashboardGeneration) return;
             EngineWslVersion = string.IsNullOrWhiteSpace(info.WslVersion) ? "—" : info.WslVersion;
             EngineKernelVersion = string.IsNullOrWhiteSpace(info.KernelVersion) ? "—" : info.KernelVersion;
             EngineSessionText = info.SessionCount is > 0
@@ -1397,6 +1663,7 @@ public partial class MainViewModel : ObservableObject, IDisposable, IResourceAcc
         }
         catch (System.Exception ex)
         {
+            if (_disposed || ct.IsCancellationRequested || generation != _dashboardGeneration) return;
             EngineHealthy = false;
             EngineStatusText = "引擎不可用";
             EngineWslVersion = "—";
@@ -1409,34 +1676,46 @@ public partial class MainViewModel : ObservableObject, IDisposable, IResourceAcc
         // ---- 资源快照（wslc stats -a）----
         try
         {
-            var stats = await _client.GetStatsAsync(CancellationToken.None);
-            Stats = new ObservableCollection<StatInfo>(stats);
-            RebuildContainerView();
-            UpdateDashboardSummary();
+            await RefreshStatsCoreAsync(ct);
         }
         catch (System.Exception)
         {
             // 没有运行中容器时 stats 可能报错，这属于正常空态，静默处理。
-            UpdateDashboardSummary();
+            if (!_disposed && !ct.IsCancellationRequested && generation == _dashboardGeneration)
+                UpdateDashboardSummary();
         }
     }
 
-    public async Task RefreshNetworksAsync()
+    public Task RefreshNetworksAsync() => RefreshNetworksAsync(CancellationToken.None);
+    public async Task RefreshNetworksAsync(CancellationToken ct)
     {
-        var n = await _client.ListNetworksAsync(CurrentToken);
+        var n = await _client.ListNetworksAsync(ct);
+        ct.ThrowIfCancellationRequested();
+        if (_disposed) throw new OperationCanceledException();
         Networks = new ObservableCollection<NetworkInfo>(n);
+        UpdateDashboardSummary();
     }
 
-    public async Task RefreshImagesAsync()
+    public Task RefreshImagesAsync() => RefreshImagesAsync(CancellationToken.None);
+    public async Task RefreshImagesAsync(CancellationToken ct)
     {
-        var i = await _client.ListImagesAsync(CurrentToken);
+        var i = await _client.ListImagesAsync(ct);
+        ct.ThrowIfCancellationRequested();
+        if (_disposed) throw new OperationCanceledException();
         Images = new ObservableCollection<ImageInfo>(i);
+        Maintenance.Recompute();
+        UpdateDashboardSummary();
     }
 
-    public async Task RefreshVolumesAsync()
+    public Task RefreshVolumesAsync() => RefreshVolumesAsync(CancellationToken.None);
+    public async Task RefreshVolumesAsync(CancellationToken ct)
     {
-        var v = await _client.ListVolumesAsync(CurrentToken);
+        var v = await _client.ListVolumesAsync(ct);
+        ct.ThrowIfCancellationRequested();
+        if (_disposed) throw new OperationCanceledException();
         Volumes = new ObservableCollection<VolumeInfo>(v);
+        Maintenance.Recompute();
+        UpdateDashboardSummary();
     }
 
     // ---------------- 批量操作（Select 模式）----------------
@@ -1480,51 +1759,67 @@ public partial class MainViewModel : ObservableObject, IDisposable, IResourceAcc
     private async Task RunBulkAsync(
         string label,
         string confirmTitle,
-        string confirmMessage,
+        Func<ContainerInfo, bool> applicable,
         Func<string, CancellationToken, Task> op)
     {
-        var targets = SelectedNames.ToList();
-        if (targets.Count == 0) return;
-
-        if (_dialogs is not null && !await _dialogs.ConfirmAsync(confirmTitle, confirmMessage))
-            return;
-
-        var ct = BeginOp();
-        IsBusy = true;
+        var picked = Containers.Where(c => SelectedNames.Contains(c.Name)).ToList();
+        var targets = picked.Where(c => applicable(c) && HasSafeContainerIdentity(c, c.Id))
+            .Select(c => (Item: c, Name: c.Name, Id: c.Id)).ToList();
+        var skipped = picked.Count - targets.Count;
+        if (targets.Count == 0 || !TryBeginOp(out var ct)) return;
         var ok = 0;
         var failed = new List<string>();
+        var cancelled = false;
+        var processed = 0;
+        var mutationStarted = false;
+        Exception? refreshError = null;
         try
         {
-            foreach (var name in targets)
+            if (_dialogs is not null && !await _dialogs.ConfirmAsync(confirmTitle,
+                $"将{label} {targets.Count} 个容器，跳过 {skipped} 个不适用项。" +
+                (label == "删除" ? "此操作不可撤销。" : "") + "确定继续？")) return;
+            foreach (var target in targets)
             {
+                if (ct.IsCancellationRequested) { cancelled = true; break; }
+                if (target.Item.Name != target.Name || !applicable(target.Item) ||
+                    !HasSafeContainerIdentity(target.Item, target.Id))
+                { skipped++; processed++; continue; }
                 try
                 {
-                    await op(name, ct);
+                    mutationStarted = true;
+                    await op(target.Id, ct);
                     ok++;
+                    processed++;
                 }
                 catch (System.OperationCanceledException)
                 {
-                    throw; // 用户取消：立即中止，不记为失败
+                    cancelled = true;
+                    break;
                 }
                 catch (System.Exception ex)
                 {
                     // 逐项容错：一个容器失败（如已被删）不该让整批停下来。
-                    failed.Add($"{name}：{ex.Message}");
+                    failed.Add($"{target.Name}：{ex.Message}");
+                    processed++;
                 }
             }
 
-            await RefreshContainersAsync();
-            Ports.Rebuild();
-            UpdateBulkStates();
-
-            Status = failed.Count == 0
-                ? $"已{label} {ok} 个容器"
-                : $"已{label} {ok} 个，{failed.Count} 个失败";
-            IsInfoBarOpen = false;
-            if (failed.Count > 0)
+            if (mutationStarted && !_disposed)
             {
-                InfoMessage = $"部分{label}失败：\n" + string.Join("\n", failed.Take(5));
+                try { await RefreshAfterContainerChangeAsync(CancellationToken.None); }
+                catch (Exception ex) { refreshError = ex; }
+            }
+            if (_disposed) return;
+            Status = $"{label}：成功 {ok}，失败 {failed.Count}，跳过 {skipped}" +
+                (cancelled ? $"，取消或未处理 {targets.Count - processed}" : "") +
+                (refreshError is not null ? "，刷新失败" : "");
+            IsInfoBarOpen = false;
+            if (failed.Count > 0 || refreshError is not null)
+            {
+                InfoMessage = Status;
+                if (failed.Count > 0) InfoMessage += $"\n{label}失败：\n" + string.Join("\n", failed.Take(5));
                 if (failed.Count > 5) InfoMessage += $"\n…另有 {failed.Count - 5} 个";
+                if (refreshError is not null) InfoMessage += $"\n刷新失败：{refreshError.Message}。请手动刷新。";
                 InfoSeverity = InfoBarSeverity.Warning;
                 IsInfoBarOpen = true;
             }
@@ -1535,7 +1830,7 @@ public partial class MainViewModel : ObservableObject, IDisposable, IResourceAcc
         }
         finally
         {
-            IsBusy = false;
+            EndOp();
         }
     }
 
@@ -1543,21 +1838,21 @@ public partial class MainViewModel : ObservableObject, IDisposable, IResourceAcc
     private Task BulkStartAsync() => RunBulkAsync(
         "启动",
         "批量启动",
-        $"确定启动选中的 {SelectedNames.Count} 个容器？",
+        c => c.IsStopped,
         (name, ct) => _client.StartAsync(name, ct));
 
     [RelayCommand]
     private Task BulkStopAsync() => RunBulkAsync(
         "停止",
         "批量停止",
-        $"确定停止选中的 {SelectedNames.Count} 个容器？",
+        c => c.IsRunning,
         (name, ct) => _client.StopAsync(name, ct));
 
     [RelayCommand]
     private Task BulkDeleteAsync() => RunBulkAsync(
         "删除",
         "批量删除",
-        $"确定**删除**选中的 {SelectedNames.Count} 个容器？此操作不可撤销。",
+        _ => true,
         (name, ct) => _client.DeleteContainerAsync(name, ct));
 
     /// <summary>
@@ -1568,9 +1863,9 @@ public partial class MainViewModel : ObservableObject, IDisposable, IResourceAcc
     {
         var picked = Containers.Where(c => SelectedNames.Contains(c.Name)).ToList();
         HasSelectionForBulk = picked.Count > 0;
-        CanBulkStart = picked.Any(c => !c.IsRunning);
-        CanBulkStop = picked.Any(c => c.IsRunning);
-        CanBulkDelete = picked.Count > 0;
+        CanBulkStart = !IsBusy && picked.Any(c => c.IsStopped && HasSafeContainerIdentity(c, c.Id));
+        CanBulkStop = !IsBusy && picked.Any(c => c.IsRunning && HasSafeContainerIdentity(c, c.Id));
+        CanBulkDelete = !IsBusy && picked.Any(c => HasSafeContainerIdentity(c, c.Id));
     }
 
     /// <summary>
@@ -1591,13 +1886,18 @@ public partial class MainViewModel : ObservableObject, IDisposable, IResourceAcc
     }
 
     /// <summary>容器单表刷新（prune 后用，不必拉全套）。</summary>
-    public async Task RefreshContainersAsync()
+    public Task RefreshContainersAsync() => RefreshContainersAsync(CancellationToken.None);
+    public async Task RefreshContainersAsync(CancellationToken ct)
     {
-        var c = await _client.ListContainersAsync(CurrentToken);
+        var c = await _client.ListContainersAsync(ct);
+        ct.ThrowIfCancellationRequested();
+        if (_disposed) throw new OperationCanceledException();
         UpdateContainersInPlace(c);
         RebuildContainerView();
         Ports.Rebuild();
         UpdateBulkStates();
+        Maintenance.Recompute();
+        UpdateDashboardSummary();
     }
 
 
@@ -1612,6 +1912,12 @@ public partial class MainViewModel : ObservableObject, IDisposable, IResourceAcc
     /// </summary>
     public void Dispose()
     {
+        if (_disposed) return;
+        _disposed = true;
+        _statsRequestGeneration++;
+        _dashboardGeneration++;
+        _lifetimeCts.Cancel();
+        _lifetimeCts.Dispose();
         // 采样计时器与历史桶都在采样子 VM 里，Stop 即停表（计时器不实现 IDisposable，
         // 随所属 DispatcherQueue 一起回收）。
         Sampling.Stop();
@@ -1622,11 +1928,10 @@ public partial class MainViewModel : ObservableObject, IDisposable, IResourceAcc
         _opCts?.Cancel();
         _opCts?.Dispose();
         _opCts = null;
-        _statsCts?.Cancel();
-        _statsCts?.Dispose();
-        _statsCts = null;
+        _inspectGeneration++;
         _inspectCts?.Cancel();
         _inspectCts?.Dispose();
         _inspectCts = null;
+        CancelLogs();
     }
 }

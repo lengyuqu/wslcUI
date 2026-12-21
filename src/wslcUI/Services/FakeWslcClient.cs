@@ -12,13 +12,28 @@ namespace wslcUI.Services;
 /// </summary>
 public sealed class FakeWslcClient : IWslcClient
 {
+    // Keep each fixture's identity stable across list, stats, sampling and events.
+    private const string WebContainerId = "0f1e2d3c4b5a6789abcdef0123456789abcdef0123456789abcdef0123456789";
+    private const string DbContainerId = "1a2b3c4d5e6f7890abcdef0123456789abcdef0123456789abcdef0123456789";
+
+    private static string ResolveContainerName(string reference)
+    {
+        // Like the UI's identity matching, accept unambiguous ID prefixes of at least 12 characters.
+        if (reference is { Length: >= 12 })
+        {
+            if (WebContainerId.StartsWith(reference, StringComparison.OrdinalIgnoreCase)) return "web";
+            if (DbContainerId.StartsWith(reference, StringComparison.OrdinalIgnoreCase)) return "db";
+        }
+        return reference;
+    }
+
     public Task<bool> IsReadyAsync(CancellationToken ct = default) => Task.FromResult(true);
 
     public Task<IReadOnlyList<ContainerInfo>> ListContainersAsync(CancellationToken ct = default) =>
         Task.FromResult<IReadOnlyList<ContainerInfo>>(new List<ContainerInfo>
         {
-            new() { Name = "web", Image = "nginx:latest", Status = "Running" },
-            new() { Name = "db", Image = "redis:latest", Status = "Stopped" },
+            new() { Id = WebContainerId, Name = "web", Image = "nginx:latest", Status = "Running" },
+            new() { Id = DbContainerId, Name = "db", Image = "redis:latest", Status = "Stopped" },
         });
 
     public Task<IReadOnlyList<ImageInfo>> ListImagesAsync(CancellationToken ct = default) =>
@@ -63,22 +78,22 @@ public sealed class FakeWslcClient : IWslcClient
     }
 
     public Task<string> GetLogsAsync(string name, CancellationToken ct = default) =>
-        Task.FromResult($"[fake logs] container {name} is running…");
+        Task.FromResult($"[fake logs] container {ResolveContainerName(name)} is running…");
 
     public Task<IReadOnlyList<StatInfo>> GetStatsAsync(CancellationToken ct = default) =>
         Task.FromResult<IReadOnlyList<StatInfo>>(new List<StatInfo>
         {
-            new() { Container = "web", Cpu = "0.52%", Mem = "14.2MiB / 2GiB", MemPercent = "0.69%", NetIo = "1.2kB / 0B", BlockIo = "0B / 0B", Pids = "12" },
-            new() { Container = "db", Cpu = "2.31%", Mem = "48.7MiB / 2GiB", MemPercent = "2.38%", NetIo = "3.4kB / 1.1kB", BlockIo = "2.0MB / 0B", Pids = "21" },
+            new() { ContainerId = WebContainerId, Container = "web", Cpu = "0.52%", Mem = "14.2MiB / 2GiB", MemPercent = "0.69%", NetIo = "1.2kB / 0B", BlockIo = "0B / 0B", Pids = "12" },
+            new() { ContainerId = DbContainerId, Container = "db", Cpu = "2.31%", Mem = "48.7MiB / 2GiB", MemPercent = "2.38%", NetIo = "3.4kB / 1.1kB", BlockIo = "2.0MB / 0B", Pids = "21" },
         });
 
     public Task<IReadOnlyList<StatInfo>> GetStatsSnapshotAsync(CancellationToken ct = default) =>
         Task.FromResult<IReadOnlyList<StatInfo>>(new List<StatInfo>
         {
-            new() { Container = "web", Cpu = "0.52%", Mem = "14.2MiB / 2GiB", MemPercent = "0.69%",
+            new() { ContainerId = WebContainerId, Container = "web", Cpu = "0.52%", Mem = "14.2MiB / 2GiB", MemPercent = "0.69%",
                     NetIo = "1.2kB / 0B", BlockIo = "0B / 0B", Pids = "12",
                     CpuPercent = 0.52, MemUsedBytes = 14889779, HasNumbers = true },
-            new() { Container = "db", Cpu = "2.31%", Mem = "48.7MiB / 2GiB", MemPercent = "2.38%",
+            new() { ContainerId = DbContainerId, Container = "db", Cpu = "2.31%", Mem = "48.7MiB / 2GiB", MemPercent = "2.38%",
                     NetIo = "3.4kB / 1.1kB", BlockIo = "2.0MB / 0B", Pids = "21",
                     CpuPercent = 2.31, MemUsedBytes = 51060327, HasNumbers = true },
         });
@@ -106,7 +121,7 @@ public sealed class FakeWslcClient : IWslcClient
     public Task RemoveVolumeAsync(string name, CancellationToken ct = default) => Task.CompletedTask;
 
     public Task<IReadOnlyList<ContainerMount>> InspectContainerAsync(string name, CancellationToken ct = default) =>
-        Task.FromResult<IReadOnlyList<ContainerMount>>(name switch
+        Task.FromResult<IReadOnlyList<ContainerMount>>(ResolveContainerName(name) switch
         {
             "web" => new List<ContainerMount>
             {
@@ -261,21 +276,21 @@ public sealed class FakeWslcClient : IWslcClient
             new()
             {
                 Timestamp = DateTimeOffset.Now.AddSeconds(-30),
-                Category = "container", Action = "create", ObjectId = "0f1e2d3c4b5a6789abcdef0123456789abcdef0123456789abcdef0123456789",
+                Category = "container", Action = "create", ObjectId = WebContainerId,
                 Name = "web", Image = "nginx:latest", Details = "image=nginx:latest, name=web",
                 Fields = new Dictionary<string, string> { ["image"] = "nginx:latest", ["name"] = "web" },
             },
             new()
             {
                 Timestamp = DateTimeOffset.Now.AddSeconds(-20),
-                Category = "container", Action = "start", ObjectId = "0f1e2d3c4b5a6789abcdef0123456789abcdef0123456789abcdef0123456789",
+                Category = "container", Action = "start", ObjectId = WebContainerId,
                 Name = "web", Image = "nginx:latest", Details = "image=nginx:latest, name=web",
                 Fields = new Dictionary<string, string> { ["image"] = "nginx:latest", ["name"] = "web" },
             },
             new()
             {
                 Timestamp = DateTimeOffset.Now.AddSeconds(-10),
-                Category = "container", Action = "stop", ObjectId = "0f1e2d3c4b5a6789abcdef0123456789abcdef0123456789abcdef0123456789",
+                Category = "container", Action = "stop", ObjectId = WebContainerId,
                 Name = "web", Image = "nginx:latest", Details = "exitCode=137, image=nginx:latest, name=web",
                 Fields = new Dictionary<string, string>
                 {

@@ -23,12 +23,18 @@ namespace wslcUI.ViewModels;
 public partial class ContainerFilesViewModel : ObservableObject, IDisposable
 {
     private readonly IWslcClient _client;
+    private readonly ContainerIdentityLease _identity;
     private CancellationTokenSource? _opCts;
     private int _opSeq;
+    private bool _disposed;
+    // 只有与目录快照成对发布的 Entries/CurrentPath 才能作为文件操作上下文。
+    private string _loadedPath = "/";
+    private ObservableCollection<ContainerFileEntry>? _loadedEntries;
 
-    public string ContainerName { get; }
+    public string ContainerName => _identity.Name;
+    public string ContainerId => _identity.Id;
 
-    /// <summary>由窗口注入的确认回调（标题, 正文）→ 是否继续。null 时直接继续。</summary>
+    /// <summary>由窗口注入的确认回调（标题, 正文）→ 是否继续。缺失时拒绝删除。</summary>
     public Func<string, string, Task<bool>>? ConfirmAsync { get; set; }
 
     /// <summary>已成功加载、当前列表所对应的目录（删除/上传/下载只认它）。</summary>
@@ -47,10 +53,11 @@ public partial class ContainerFilesViewModel : ObservableObject, IDisposable
     [ObservableProperty] public partial string ErrorMessage { get; set; } = "";
     [ObservableProperty] public partial bool IsErrorOpen { get; set; }
 
-    public ContainerFilesViewModel(IWslcClient client, string containerName)
+    internal ContainerFilesViewModel(IWslcClient client, ContainerIdentityLease identity)
     {
         _client = client;
-        ContainerName = containerName;
+        _identity = identity;
+        _loadedEntries = Entries;
         CanGoUp = ParentOf(CurrentPath) != CurrentPath;
     }
 
@@ -63,10 +70,30 @@ public partial class ContainerFilesViewModel : ObservableObject, IDisposable
     }
 
     /// <summary>该序号是否仍是当前操作。旧操作不得再改任何 UI 状态。</summary>
-    private bool IsCurrent(int seq) => seq == _opSeq;
+    private bool IsCurrent(int seq) => !_disposed && seq == _opSeq;
+
+    private void EnsureCurrent(int seq, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (!IsCurrent(seq)) throw new OperationCanceledException(ct);
+        if (!_identity.IsCurrent())
+            throw new InvalidOperationException("容器身份已变化或无法确认；请刷新列表后重新打开文件窗口。");
+    }
+
+    private async Task EnsureIdentityAsync(int seq, CancellationToken ct)
+    {
+        EnsureCurrent(seq, ct);
+        var snapshot = await _client.ListContainersAsync(ct);
+        EnsureCurrent(seq, ct);
+        if (!_identity.MatchesSnapshot(snapshot))
+            throw new InvalidOperationException("容器已删除、重建或身份不唯一；请刷新列表后重新打开文件窗口。");
+    }
 
     public void Dispose()
     {
+        if (_disposed) return;
+        _disposed = true;
+        _opSeq++;
         _opCts?.Cancel();
         _opCts?.Dispose();
         _opCts = null;
@@ -78,20 +105,37 @@ public partial class ContainerFilesViewModel : ObservableObject, IDisposable
     /// <summary>加载指定目录。目录不存在时保留原路径并报错，不把 UI 卡在半路。</summary>
     private async Task LoadAsync(string path, string? successStatus = null)
     {
+        if (_disposed) return;
         var (ct, seq) = BeginOp();
         IsBusy = true;
         Status = $"读取 {path} …";
         try
         {
-            var entries = await _client.ListDirectoryAsync(ContainerName, path, ct);
-            if (!IsCurrent(seq)) return;
+            await EnsureIdentityAsync(seq, ct);
+            var entries = await _client.ListDirectoryAsync(ContainerId, path, ct);
+            // 目录命令返回后再次取后端快照，避免主列表尚未刷新时发布已被重建的容器结果。
+            await EnsureIdentityAsync(seq, ct);
+            var loadedEntries = new ObservableCollection<ContainerFileEntry>(entries);
+            // 属性通知可能同步重入；在完整发布新路径及条目前先使旧快照失效。
+            _loadedEntries = null;
             CurrentPath = path;
+            EnsureCurrent(seq, ct);
             PathInput = path;
+            EnsureCurrent(seq, ct);
             CanGoUp = ParentOf(path) != path;
-            Entries = new ObservableCollection<ContainerFileEntry>(entries);
+            EnsureCurrent(seq, ct);
+            Entries = loadedEntries;
+            EnsureCurrent(seq, ct);
             HasEntries = Entries.Count > 0;
+            EnsureCurrent(seq, ct);
             SelectedEntry = null;
+            EnsureCurrent(seq, ct);
             IsErrorOpen = false;
+            EnsureCurrent(seq, ct);
+            if (CurrentPath != path || !ReferenceEquals(Entries, loadedEntries))
+                throw new InvalidOperationException("目录内容已变化；请刷新后重试。");
+            _loadedPath = path;
+            _loadedEntries = loadedEntries;
             Status = successStatus ?? $"{path} — {Entries.Count} 项";
         }
         catch (OperationCanceledException)
@@ -102,9 +146,9 @@ public partial class ContainerFilesViewModel : ObservableObject, IDisposable
         {
             if (!IsCurrent(seq)) return;
             // 路径无效时不切换 CurrentPath（用户仍看到旧目录），只报错。
-            ErrorMessage = ex.Message;
+            ErrorMessage = successStatus is null ? ex.Message : $"{successStatus}，但刷新目录失败：{ex.Message}";
             IsErrorOpen = true;
-            Status = "读取失败";
+            Status = successStatus is null ? "读取失败" : $"{successStatus}；刷新目录失败";
             HasEntries = Entries.Count > 0;
         }
         finally
@@ -132,6 +176,7 @@ public partial class ContainerFilesViewModel : ObservableObject, IDisposable
     private Task OpenSelectedAsync()
     {
         if (SelectedEntry is not { IsDirectory: true } dir) return Task.CompletedTask;
+        if (!IsEntryCurrent(dir, CurrentPath, dir.Name, dir.Kind)) return Task.CompletedTask;
         return LoadAsync(Combine(CurrentPath, dir.Name));
     }
 
@@ -139,24 +184,31 @@ public partial class ContainerFilesViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private async Task DeleteAsync()
     {
-        if (SelectedEntry is not { } entry) return;
-        var target = Combine(CurrentPath, entry.Name);
-
-        if (ConfirmAsync is not null &&
-            !await ConfirmAsync("删除",
-                $"确定删除「{target}」吗？\n\n" +
-                (entry.IsDirectory ? "这是**目录**，其下所有内容会被递归删除。" : "该文件会被删除。") +
-                "\n此操作不可撤销。"))
-            return;
-
+        if (_disposed || IsBusy || SelectedEntry is not { } entry) return;
+        var directory = CurrentPath;
+        var entryName = entry.Name;
+        var entryKind = entry.Kind;
+        var target = Combine(directory, entryName);
         var (ct, seq) = BeginOp();
         IsBusy = true;
-        Status = $"删除 {target} …";
+        var deleted = false;
         try
         {
-            await _client.DeletePathAsync(ContainerName, target, ct);
-            if (!IsCurrent(seq)) return;
-            await LoadAsync(CurrentPath, $"已删除 {entry.Name}");
+            if (ConfirmAsync is null || !await ConfirmAsync("删除",
+                $"确定删除「{target}」吗？\n\n" +
+                (entry.IsDirectory ? "这是**目录**，其下所有内容会被递归删除。" : "该文件会被删除。") +
+                "\n此操作不可撤销。")) return;
+            EnsureCurrent(seq, ct);
+            if (!IsEntryCurrent(entry, directory, entryName, entryKind)) return;
+            await EnsureIdentityAsync(seq, ct);
+            if (!IsEntryCurrent(entry, directory, entryName, entryKind)) return;
+            Status = $"删除 {target} …";
+            EnsureCurrent(seq, ct);
+            if (!IsEntryCurrent(entry, directory, entryName, entryKind)) return;
+            await _client.DeletePathAsync(ContainerId, target, ct);
+            deleted = true;
+            EnsureCurrent(seq, ct);
+            await LoadAsync(CurrentPath, $"已删除 {entryName}");
         }
         catch (OperationCanceledException)
         {
@@ -165,9 +217,9 @@ public partial class ContainerFilesViewModel : ObservableObject, IDisposable
         catch (Exception ex)
         {
             if (!IsCurrent(seq)) return;
-            ErrorMessage = ex.Message;
+            ErrorMessage = deleted ? $"删除已完成，但后续身份检查失败：{ex.Message}" : ex.Message;
             IsErrorOpen = true;
-            Status = "删除失败";
+            Status = deleted ? "已删除；身份检查失败" : "删除失败";
         }
         finally
         {
@@ -180,19 +232,24 @@ public partial class ContainerFilesViewModel : ObservableObject, IDisposable
     /// 把本地路径上传到**当前目录**。因为 wslc 的 `container cp` 不支持指定目标文件名
     /// （见 <c>WslcCli.CopyToContainerAsync</c> 注释），文件名沿用本地文件名。
     /// </summary>
-    public async Task UploadAsync(IReadOnlyList<string> localPaths)
+    public async Task UploadAsync(IReadOnlyList<string> localPaths, string targetDir)
     {
-        if (localPaths.Count == 0) return;
+        if (_disposed || IsBusy || localPaths.Count == 0 || !IsDirectoryCurrent(targetDir)) return;
         // 目标目录在开始时固定：上传期间用户切目录不应把后续文件丢到新目录。
-        var targetDir = CurrentPath;
         var (ct, seq) = BeginOp();
         IsBusy = true;
         Status = $"上传 {localPaths.Count} 项到 {targetDir} …";
+        var uploaded = 0;
         try
         {
             foreach (var local in localPaths)
-                await _client.CopyToContainerAsync(ContainerName, local, targetDir, ct);
-            if (!IsCurrent(seq)) return;
+            {
+                await EnsureIdentityAsync(seq, ct);
+                if (!IsDirectoryCurrent(targetDir)) return;
+                await _client.CopyToContainerAsync(ContainerId, local, targetDir, ct);
+                uploaded++;
+                EnsureCurrent(seq, ct);
+            }
             await LoadAsync(CurrentPath, $"已上传 {localPaths.Count} 项到 {targetDir}");
         }
         catch (OperationCanceledException)
@@ -202,9 +259,9 @@ public partial class ContainerFilesViewModel : ObservableObject, IDisposable
         catch (Exception ex)
         {
             if (!IsCurrent(seq)) return;
-            ErrorMessage = ex.Message;
+            ErrorMessage = uploaded > 0 ? $"已上传 {uploaded}/{localPaths.Count} 项，后续中止：{ex.Message}" : ex.Message;
             IsErrorOpen = true;
-            Status = "上传失败";
+            Status = uploaded > 0 ? $"已上传 {uploaded}/{localPaths.Count} 项；后续中止" : "上传失败";
         }
         finally
         {
@@ -213,17 +270,22 @@ public partial class ContainerFilesViewModel : ObservableObject, IDisposable
     }
 
     /// <summary>把容器内一个条目下载到本地**文件**路径（目录会被 <c>container cp</c> 递归拷出）。</summary>
-    public async Task DownloadAsync(ContainerFileEntry entry, string localPath)
+    public async Task DownloadAsync(ContainerFileEntry entry, string localPath, string sourceDir, string entryName, ContainerFileKind entryKind)
     {
+        if (_disposed || IsBusy || !IsEntryCurrent(entry, sourceDir, entryName, entryKind)) return;
         // 源路径在开始时固定：下载期间切目录不应改到别的文件。
-        var sourcePath = Combine(CurrentPath, entry.Name);
+        var sourcePath = Combine(sourceDir, entryName);
         var (ct, seq) = BeginOp();
         IsBusy = true;
-        Status = $"下载 {entry.Name} …";
+        Status = $"下载 {entryName} …";
+        var downloaded = false;
         try
         {
-            await _client.CopyFromContainerAsync(ContainerName, sourcePath, localPath, ct);
-            if (!IsCurrent(seq)) return;
+            await EnsureIdentityAsync(seq, ct);
+            if (!IsEntryCurrent(entry, sourceDir, entryName, entryKind)) return;
+            await _client.CopyFromContainerAsync(ContainerId, sourcePath, localPath, ct);
+            downloaded = true;
+            EnsureCurrent(seq, ct);
             Status = $"已下载到 {localPath}";
             IsErrorOpen = false;
         }
@@ -234,15 +296,23 @@ public partial class ContainerFilesViewModel : ObservableObject, IDisposable
         catch (Exception ex)
         {
             if (!IsCurrent(seq)) return;
-            ErrorMessage = ex.Message;
+            ErrorMessage = downloaded ? $"下载已完成，但后续身份检查失败：{ex.Message}" : ex.Message;
             IsErrorOpen = true;
-            Status = "下载失败";
+            Status = downloaded ? "已下载；身份检查失败" : "下载失败";
         }
         finally
         {
             if (IsCurrent(seq)) IsBusy = false;
         }
     }
+
+    private bool IsDirectoryCurrent(string directory) =>
+        _loadedEntries is not null && ReferenceEquals(Entries, _loadedEntries) &&
+        CurrentPath == directory && _loadedPath == directory;
+
+    private bool IsEntryCurrent(ContainerFileEntry entry, string directory, string name, ContainerFileKind kind) =>
+        IsDirectoryCurrent(directory) && entry.Name == name && entry.Kind == kind &&
+        ReferenceEquals(SelectedEntry, entry) && Entries.Contains(entry);
 
     // ---------------- 纯路径函数（可单测，无 UI 依赖）----------------
 
@@ -280,5 +350,34 @@ public partial class ContainerFilesViewModel : ObservableObject, IDisposable
         if (s.Length == 1) return "/"; // 就是 "/"
         var trimmed = s.TrimEnd('/');
         return trimmed.Length == 0 ? "/" : trimmed;
+    }
+}
+
+/// <summary>
+/// 不可变的容器身份与主列表有效性检查；名称只用于展示和歧义检测，绝不作为操作目标。
+/// 调用方应在 UI 线程访问该对象：检查回调读取主窗口的容器集合。
+/// </summary>
+internal sealed class ContainerIdentityLease
+{
+    private readonly Func<bool> _isCurrent;
+    internal string Name { get; }
+    internal string Id { get; }
+
+    internal ContainerIdentityLease(string name, string id, Func<bool> isCurrent)
+    {
+        Name = name;
+        Id = id;
+        _isCurrent = isCurrent;
+    }
+
+    internal bool IsCurrent() =>
+        !string.IsNullOrWhiteSpace(Name) && ContainerIdMatcher.IsUsable(Id) && _isCurrent();
+
+    internal bool MatchesSnapshot(IReadOnlyCollection<ContainerInfo> snapshot)
+    {
+        if (!IsCurrent() || snapshot is null) return false;
+        var result = StatsContainerNavigationResolver.Resolve(Name, Id, snapshot);
+        return result.IsSuccess && result.Target is { IsRunning: true } target &&
+            string.Equals(target.Name, Name, StringComparison.Ordinal);
     }
 }

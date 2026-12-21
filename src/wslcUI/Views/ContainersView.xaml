@@ -32,21 +32,21 @@
                      Text="{x:Bind ViewModel.SearchText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
             <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="6">
                 <Button Content="启动" Command="{x:Bind ViewModel.StartCommand}"
-                        IsEnabled="{x:Bind ViewModel.CanActOnContainer, Mode=OneWay}" />
+                        IsEnabled="{x:Bind ViewModel.CanStartContainer, Mode=OneWay}" />
                 <Button Content="重启" Command="{x:Bind ViewModel.RestartCommand}"
                         IsEnabled="{x:Bind ViewModel.CanActOnContainer, Mode=OneWay}" />
                 <Button Content="停止" Command="{x:Bind ViewModel.StopCommand}"
-                        IsEnabled="{x:Bind ViewModel.CanActOnContainer, Mode=OneWay}" />
+                        IsEnabled="{x:Bind ViewModel.CanStopContainer, Mode=OneWay}" />
                 <Button Content="日志" Command="{x:Bind ViewModel.ShowLogsCommand}"
                         IsEnabled="{x:Bind ViewModel.CanActOnContainer, Mode=OneWay}" />
                 <Button Content="终端" Click="OpenTerminal_Click"
-                        IsEnabled="{x:Bind ViewModel.CanActOnContainer, Mode=OneWay}" />
+                        IsEnabled="{x:Bind ViewModel.CanAttachContainer, Mode=OneWay}" />
                 <Button Content="文件" Click="OpenFiles_Click"
                         IsEnabled="{x:Bind ViewModel.CanAttachContainer, Mode=OneWay}" />
                 <Button Content="导出" Command="{x:Bind ViewModel.ExportContainerCommand}"
                         IsEnabled="{x:Bind ViewModel.CanActOnContainer, Mode=OneWay}" />
                 <Button Content="强杀" Command="{x:Bind ViewModel.KillContainerCommand}"
-                        IsEnabled="{x:Bind ViewModel.CanActOnContainer, Mode=OneWay}" />
+                        IsEnabled="{x:Bind ViewModel.CanStopContainer, Mode=OneWay}" />
             </StackPanel>
             <StackPanel Grid.Column="4" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
                 <TextBlock FontSize="12" VerticalAlignment="Center"

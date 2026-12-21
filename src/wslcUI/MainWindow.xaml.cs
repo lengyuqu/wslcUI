@@ -55,11 +55,7 @@ public sealed partial class MainWindow : Window
         // 关窗即释放 DI 容器：WslcSdkClient.Dispose 会 Terminate SDK Session，
         // 否则进程退出时 session storage（%LOCALAPPDATA%\wslcUI\session 下的
         // VM / 镜像资源）不会被清理，一直残留。
-        this.Closed += (_, _) =>
-        {
-            AppLog.Info("主窗口关闭，释放资源");
-            App.Services.Dispose();
-        };
+        this.Closed += MainWindow_Closed;
 
         // 恢复上次保存的主题（用户偏好），无保存值时保持 VM 默认 = ElementTheme.Default
         var saved = UserSettings.LoadTheme();
@@ -113,50 +109,113 @@ public sealed partial class MainWindow : Window
             }
         };
 
-        // 事件驱动的列表自动刷新（经验来自 wslstack 的 events → forceLists）：
-        // 引擎一推事件（容器启停、镜像拉取/构建、网络变更），去抖 1.2s 后静默刷新
-        // 容器与镜像列表 —— 用户不用再手动点「刷新」才能看到引擎外部的变化。
-        // 去抖用不重复的一次性计时器：事件风暴期间只在首个事件后刷一次。
+        // 事件合并从 UI 线程启动一次性计时器：第一个事件后 1.2s 刷新，连续
+        // 事件不会让刷新无限延期；忙碌、刷新过程中收到的事件会留到后续处理。
         _eventRefreshTimer = App.DispatcherQueue.CreateTimer();
         _eventRefreshTimer.Interval = TimeSpan.FromMilliseconds(EventRefreshDebounceMs);
         _eventRefreshTimer.IsRepeating = false;
         _eventRefreshTimer.Tick += OnEventRefreshTick;
-        ViewModel.Activity.EngineEventSeen += (_, _) =>
-        {
-            // 已在跑的计时器不重启：固定「首个事件后 1.2s」足够跟手，且免去
-            // DispatcherQueueTimer 没有 Restart API 的麻烦。
-            if (!_eventRefreshTimer.IsRunning) _eventRefreshTimer.Start();
-        };
+        _eventRefreshCoordinator = new EventRefreshCoordinator(
+            () => ViewModel.IsBusy,
+            () => _eventRefreshTimer.Start(),
+            RefreshEventTargetAsync,
+            (target, ex) => AppLog.Warn($"事件自动刷新 {target} 多次失败，等待新事件重试", ex));
+        ViewModel.Activity.EngineEventSeen += OnEngineEventSeen;
     }
 
     /// <summary>事件驱动刷新的去抖窗口（毫秒）。合并引擎事件风暴。</summary>
     private const int EventRefreshDebounceMs = 1200;
 
-    private Microsoft.UI.Dispatching.DispatcherQueueTimer? _eventRefreshTimer;
+    private Microsoft.UI.Dispatching.DispatcherQueueTimer _eventRefreshTimer = null!;
+    private EventRefreshCoordinator _eventRefreshCoordinator = null!;
+    private readonly CancellationTokenSource _eventRefreshCancellation = new();
+    private readonly object _eventDispatchGate = new();
+    private EventRefreshTargets _incomingEventTargets;
+    private bool _eventDispatchPending;
+    private bool _closed;
 
-    /// <summary>
-    /// 去抖到期：静默刷新容器 + 镜像列表与概览计数卡。
-    /// 失败一律静默 —— 自动刷新不该打扰用户（错误会在用户下一次显式操作时正常上报）。
-    /// 忙碌（用户正在操作）时跳过本轮，避免与用户操作互相打断。
-    /// </summary>
+    // 流回调在后台线程：先按资源类型合并，再最多排入一个 UI 工作项，不能在此线程启动计时器。
+    private void OnEngineEventSeen(object? sender, ContainerEvent e)
+    {
+        lock (_eventDispatchGate)
+        {
+            if (_closed) return;
+            _incomingEventTargets |= EventRefreshCoordinator.Classify(e.Category);
+            if (_eventDispatchPending) return;
+            _eventDispatchPending = true;
+            if (!App.DispatcherQueue.TryEnqueue(DrainEngineEvents)) _eventDispatchPending = false;
+        }
+    }
+
+    private void DrainEngineEvents()
+    {
+        EventRefreshTargets targets;
+        lock (_eventDispatchGate)
+        {
+            if (_closed) return;
+            targets = _incomingEventTargets;
+            _incomingEventTargets = EventRefreshTargets.None;
+            _eventDispatchPending = false;
+        }
+        _eventRefreshCoordinator.Enqueue(targets);
+    }
+
     private async void OnEventRefreshTick(Microsoft.UI.Dispatching.DispatcherQueueTimer sender, object args)
     {
-        if (ViewModel.IsBusy) return;
+        try { await _eventRefreshCoordinator.TimerFiredAsync(); }
+        catch (Exception ex)
+        {
+            // async void 不能让调度异常逃到应用未处理异常路径。
+            AppLog.Warn("事件自动刷新调度失败", ex);
+        }
+    }
+
+    private async Task RefreshEventTargetAsync(EventRefreshTargets target)
+    {
+        if (!ViewModel.TryBeginEventRefresh())
+            throw new InvalidOperationException("无法占用事件刷新锁");
         try
         {
-            await ViewModel.RefreshContainersAsync();
-            await ViewModel.RefreshImagesAsync();
-            ViewModel.UpdateDashboardSummary();
+            var ct = _eventRefreshCancellation.Token;
+            switch (target)
+            {
+                case EventRefreshTargets.Containers: await ViewModel.RefreshContainersAsync(ct); break;
+                case EventRefreshTargets.Images: await ViewModel.RefreshImagesAsync(ct); break;
+                case EventRefreshTargets.Networks: await ViewModel.RefreshNetworksAsync(ct); break;
+                case EventRefreshTargets.Volumes: await ViewModel.RefreshVolumesAsync(ct); break;
+            }
+            if (!_closed) ViewModel.UpdateDashboardSummary();
         }
-        catch (System.Exception)
+        finally { ViewModel.EndEventRefresh(); }
+    }
+
+    private void MainWindow_Closed(object sender, WindowEventArgs args)
+    {
+        lock (_eventDispatchGate)
         {
-            // 静默：见方法注释。
+            _closed = true;
+            _incomingEventTargets = EventRefreshTargets.None;
         }
+        this.Activated -= MainWindow_Activated;
+        ViewModel.Activity.EngineEventSeen -= OnEngineEventSeen;
+        ViewModel.PropertyChanged -= OnViewModelPropertyChanged;
+        _eventRefreshTimer.Stop();
+        _eventRefreshTimer.Tick -= OnEventRefreshTick;
+        _eventRefreshCoordinator.Dispose();
+        _eventRefreshCancellation.Cancel();
+        _eventRefreshCancellation.Dispose();
+        ViewModel.Activity.Stop();
+        AppLog.Info("主窗口关闭，释放资源");
+        App.Services.Dispose();
     }
 
     private void OnViewModelPropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
-        if (e.PropertyName == nameof(MainViewModel.Theme))
+        if (e.PropertyName == nameof(MainViewModel.IsBusy))
+        {
+            _eventRefreshCoordinator?.BusyChanged();
+        }
+        else if (e.PropertyName == nameof(MainViewModel.Theme))
         {
             Root.RequestedTheme = ViewModel.Theme;
             // ElementTheme.Default 含义是「跟系统」，无对应 ApplicationTheme 值，不持久化。
@@ -200,10 +259,11 @@ public sealed partial class MainWindow : Window
     private async void MainWindow_Activated(object sender, WindowActivatedEventArgs e)
     {
         this.Activated -= MainWindow_Activated;
+        ViewModel.Activity.Start();
         await ViewModel.RefreshCommand.ExecuteAsync(null);
         // 无条件跑一次：首屏是概览页，且状态栏的 wslc 版本号也来自这里
         // （system info 是唯一的引擎版本来源）。
-        await ViewModel.RefreshDashboardCommand.ExecuteAsync(null);
+        if (!_closed) await ViewModel.RefreshDashboardCommand.ExecuteAsync(null);
     }
 
     /// <summary>

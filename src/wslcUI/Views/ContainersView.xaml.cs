@@ -23,11 +23,16 @@ namespace wslcUI.Views;
 public sealed partial class ContainersView : UserControl
 {
     public MainViewModel ViewModel { get; }
+    private ResourcePage _previousPage;
+    private int _pageChangeGeneration;
+    private bool _awaitingStatsNavigationSelection;
+    private ContainerInfo? _pendingScrollTarget;
 
     public ContainersView()
     {
         ViewModel = App.Services.GetRequiredService<MainViewModel>();
         InitializeComponent();
+        _previousPage = ViewModel.CurrentPage;
         // 多选模式是 VM 状态，ListView.SelectionMode 必须跟着它走 ——
         // 等到下一次 SelectionChanged 再切会吞掉用户的第一次勾选。
         ViewModel.PropertyChanged += OnViewModelPropertyChanged;
@@ -37,7 +42,86 @@ public sealed partial class ContainersView : UserControl
     private void OnViewModelPropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
         if (e.PropertyName == nameof(MainViewModel.IsSelectMode))
+        {
             SyncSelectionMode();
+            if (ViewModel.IsSelectMode)
+            {
+                _awaitingStatsNavigationSelection = false;
+                CancelPendingScroll();
+            }
+        }
+        else if (e.PropertyName == nameof(MainViewModel.CurrentPage))
+        {
+            _awaitingStatsNavigationSelection = _previousPage == ResourcePage.Stats &&
+                ViewModel.CurrentPage == ResourcePage.Containers;
+            _previousPage = ViewModel.CurrentPage;
+            var generation = ++_pageChangeGeneration;
+            // 统计跳转在同一个 UI 回合内选中目标；普通切页或解析失败不应把
+            // 等待状态留到用户下一次手动选中容器。
+            if (_awaitingStatsNavigationSelection && !DispatcherQueue.TryEnqueue(() =>
+                {
+                    if (_pageChangeGeneration == generation)
+                        _awaitingStatsNavigationSelection = false;
+                }))
+                _awaitingStatsNavigationSelection = false;
+            if (!ViewModel.IsContainersPage) CancelPendingScroll();
+        }
+        else if (e.PropertyName == nameof(MainViewModel.SelectedContainer))
+        {
+            if (ViewModel.SelectedContainer is not { } selected)
+                CancelPendingScroll();
+            else
+            {
+                if (_pendingScrollTarget is { } pending && !ReferenceEquals(selected, pending))
+                    CancelPendingScroll();
+                if (_awaitingStatsNavigationSelection && !ViewModel.IsSelectMode)
+                {
+                    _awaitingStatsNavigationSelection = false;
+                    QueueScrollToContainer(selected);
+                }
+            }
+        }
+    }
+
+    private void QueueScrollToContainer(ContainerInfo target)
+    {
+        CancelPendingScroll();
+        _pendingScrollTarget = target;
+        // 切页和退出整页详情都要重新布局，等布局后再排队滚动，
+        // 不在布局回调里直接改变滚动位置。
+        ContainersList.LayoutUpdated += ContainersList_LayoutUpdated;
+    }
+
+    private void ContainersList_LayoutUpdated(object? sender, object e)
+    {
+        if (_pendingScrollTarget is not null && ContainersList.IsLoaded && ContainersList.ActualHeight > 0 &&
+            !DispatcherQueue.TryEnqueue(ScrollToPendingContainer))
+            CancelPendingScroll();
+    }
+
+    private void ScrollToPendingContainer()
+    {
+        var target = _pendingScrollTarget;
+        if (target is null) return;
+        if (!ViewModel.IsContainersPage || ViewModel.IsSelectMode ||
+            !ReferenceEquals(ViewModel.SelectedContainer, target) ||
+            !ViewModel.FilteredContainers.Any(item => ReferenceEquals(item, target)))
+        {
+            CancelPendingScroll();
+            return;
+        }
+
+        if (!ContainersList.IsLoaded || ContainersList.ActualHeight <= 0 ||
+            !ContainersList.Items.Contains(target)) return;
+
+        CancelPendingScroll();
+        ContainersList.ScrollIntoView(target);
+    }
+
+    private void CancelPendingScroll()
+    {
+        _pendingScrollTarget = null;
+        ContainersList.LayoutUpdated -= ContainersList_LayoutUpdated;
     }
 
     private void SyncSelectionMode()
@@ -64,23 +148,25 @@ public sealed partial class ContainersView : UserControl
     /// <summary>行内「终端」：exec 一个交互式 shell。选中项由列表 TwoWay 绑定保证。</summary>
     private async void OpenTerminal_Click(object sender, RoutedEventArgs e)
     {
-        if (ViewModel.SelectedContainer is null) return;
-        await ContainerActions.OpenTerminalAsync(ViewModel.SelectedContainer.Name, XamlRoot);
+        if (!ViewModel.CanAttachContainer || ViewModel.SelectedContainer is not { } target) return;
+        await ContainerActions.OpenTerminalAsync(ViewModel, target, XamlRoot);
     }
 
     /// <summary>双击行直接开终端（与 Docker Desktop 一致）。</summary>
     private async void ContainersList_DoubleTapped(object sender, DoubleTappedRoutedEventArgs e)
     {
-        if (ViewModel.SelectedContainer is null) return;
-        await ContainerActions.OpenTerminalAsync(ViewModel.SelectedContainer.Name, XamlRoot);
+        if (ViewModel.IsSelectMode || !ViewModel.CanAttachContainer ||
+            ViewModel.SelectedContainer is not { } target ||
+            e.OriginalSource is not FrameworkElement { DataContext: ContainerInfo tapped } ||
+            !ReferenceEquals(tapped, target)) return;
+        await ContainerActions.OpenTerminalAsync(ViewModel, target, XamlRoot);
     }
 
     /// <summary>行内「文件」：浏览容器内文件系统。仅 Running 可用（按钮由 CanAttachContainer 守门）。</summary>
     private void OpenFiles_Click(object sender, RoutedEventArgs e)
     {
-        if (ViewModel.SelectedContainer is null) return;
-        if (!ViewModel.SelectedContainer.IsRunning) return;
-        ContainerActions.OpenFiles(ViewModel.SelectedContainer.Name);
+        if (!ViewModel.CanAttachContainer || ViewModel.SelectedContainer is not { } target) return;
+        ContainerActions.OpenFiles(ViewModel, target);
     }
 
     /// <summary>

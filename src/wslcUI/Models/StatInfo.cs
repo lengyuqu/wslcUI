@@ -11,6 +11,8 @@ namespace wslcUI.Models;
 /// </summary>
 public class StatInfo
 {
+    /// <summary>快照关联的容器 ID（可能为短 ID；缺失时为空）。</summary>
+    public string ContainerId { get; set; } = "";
     public string Container { get; set; } = "";
     public string Cpu { get; set; } = "";
     public string Mem { get; set; } = "";        // e.g. "12.3MiB / 2GiB"

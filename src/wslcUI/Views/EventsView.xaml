@@ -31,12 +31,12 @@
                        VerticalAlignment="Center" Margin="0,0,12,0" />
             <TextBlock Grid.Column="1" VerticalAlignment="Center" FontSize="12.5" TextWrapping="Wrap"
                        Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                       Text="wslc 主动推送的实时事件，比轮询更快看到容器启停与网络变更。离开本页自动停止监听。" />
+                       Text="wslc 主动推送的实时事件。监听在各页面持续，停止监听也会关闭事件驱动的自动刷新。" />
             <TextBox Grid.Column="2" MinWidth="180" MaxWidth="260" PlaceholderText="过滤事件（名称 / 动作…）"
                      VerticalAlignment="Center"
                      Text="{x:Bind ViewModel.Activity.FilterText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
             <ToggleButton Grid.Column="3" Content="暂停显示" MinWidth="86" VerticalAlignment="Center"
-                          ToolTipService.ToolTip="暂停期间到达的事件直接丢弃，事件流子进程保持运行"
+                          ToolTipService.ToolTip="暂停期间不记录事件；事件流和自动刷新继续运行"
                           IsChecked="{x:Bind ViewModel.Activity.IsPaused, Mode=TwoWay}" />
             <Button Grid.Column="4" Content="清空" MinWidth="76"
                     Command="{x:Bind ViewModel.Activity.ClearEventsCommand}" />
@@ -93,7 +93,7 @@
                 </ListView.ItemTemplate>
             </ListView>
 
-            <TextBlock Text="进入本页即开始监听。容器启停、网络连接等事件会实时出现在这里。"
+            <TextBlock Text="监听期间，容器启停、网络连接等事件会实时出现在这里。"
                        HorizontalAlignment="Center" VerticalAlignment="Center"
                        Foreground="{ThemeResource TextFillColorTertiaryBrush}"
                        Visibility="{x:Bind conv:BoolConverters.InvertToVisibility(ViewModel.Activity.HasEvents), Mode=OneWay}" />

@@ -19,6 +19,8 @@ namespace wslcUI.Services;
 /// </summary>
 public interface IResourceAccess
 {
+    // 默认实现保持独立页面测试桩兼容；壳同时暴露尚未广播的同步占位。
+    bool IsBusy => false;
     IReadOnlyList<ContainerInfo> Containers { get; }
     IReadOnlyList<ImageInfo> Images { get; }
     IReadOnlyList<NetworkInfo> Networks { get; }

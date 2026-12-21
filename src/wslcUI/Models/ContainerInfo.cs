@@ -25,8 +25,9 @@ public class ContainerInfo : INotifyPropertyChanged
     private void Raise([CallerMemberName] string? name = null) =>
         PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
 
-    // ---- 标识字段构造后不变，auto-prop 即可 ----
-    public string Id { get; set; } = "";
+    // 列表可能从短 ID 切换到完整 ID；同一实例的详情绑定也须得到通知。
+    private string _id = "";
+    public string Id { get => _id; set { if (_id == value) return; _id = value; Raise(); } }
     public string Name { get; set; } = "";
 
     private string _image = "";
@@ -135,8 +136,22 @@ public class ContainerInfo : INotifyPropertyChanged
         }
     }
 
-    /// <summary>已选中但 inspect 未返回（≤ 2 次 SP 间）——给 UI 显示"读取中…"。</summary>
-    public bool IsMountLoading => !_mountsLoaded;
+    private bool _mountsFailed;
+    /// <summary>查询失败不是空挂载；保留未检查状态并允许用户重试。</summary>
+    public bool MountsFailed
+    {
+        get => _mountsFailed;
+        set
+        {
+            if (_mountsFailed == value) return;
+            _mountsFailed = value;
+            Raise();
+            Raise(nameof(IsMountLoading));
+        }
+    }
+
+    /// <summary>inspect 尚未成功且当前不是失败状态。</summary>
+    public bool IsMountLoading => !_mountsLoaded && !_mountsFailed;
 
     /// <summary>已查但无挂载——给 UI 显示"未挂载…"空态文案。</summary>
     public bool IsMountEmpty => _mountsLoaded && _mounts.Count == 0;

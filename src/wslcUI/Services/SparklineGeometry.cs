@@ -6,7 +6,7 @@ namespace wslcUI.Services;
 /// <summary>
 /// 把一串采样值折成折线坐标（sparkline）。刻意做成**不依赖任何 UI 类型**的纯函数
 /// （返回 <c>(double X, double Y)</c> 而不是 <c>Windows.Foundation.Point</c>），
-/// 这样曲线逻辑可以脱离窗口单测 —— ViewModel 只负责把结果塞进 <c>PointCollection</c>。
+/// 这样曲线逻辑可以脱离窗口单测 —— 视图在绑定时才将坐标转换成 <c>PointCollection</c>。
 /// </summary>
 internal static class SparklineGeometry
 {

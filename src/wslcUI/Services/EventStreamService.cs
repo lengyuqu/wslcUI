@@ -1,6 +1,7 @@
 using System;
 using System.Diagnostics;
 using System.Threading;
+using System.Threading.Tasks;
 using wslcUI.Models;
 
 namespace wslcUI.Services;
@@ -27,35 +28,46 @@ namespace wslcUI.Services;
 ///
 /// <para>
 /// <b>停止</b>：<see cref="Stop"/> 先摘掉事件处理器（防止 kill 之后仍有回调打到
-/// 已释放的对象），再 <c>Kill(entireProcessTree: true)</c> 杀整个进程树并回收，
-/// 避免留下孤儿 <c>wslc</c> 进程。可重复调用（幂等）。
+/// 已释放的对象），再尽力 <c>Kill(entireProcessTree: true)</c> 并在后台回收父进程。
+/// 系统拒绝终止或子进程已脱离时不能保证整个进程树退出。可重复调用（幂等）。
 /// </para>
 ///
 /// <para>
 /// <b>为什么不进 <see cref="IWslcClient"/></b>：长驻资源不适合做成接口方法 ——
 /// 接口方法应是「调一次、拿到结果、返回」。流服务的生命周期（Start/Stop/IsRunning）
-/// 与 ViewModel 的页面进出耦合，留在具体类里由 ViewModel 直接持有。
+/// 由应用窗口统一管理，留在具体类里由 ViewModel 直接持有。
 /// 一次性历史回读走 <c>IWslcClient.ListEventsAsync</c>。
 /// </para>
 /// </summary>
 internal sealed class EventStreamService : IDisposable
 {
     private readonly object _gate = new();
+    private readonly Func<string?, ProcessStartInfo> _createStartInfo;
+    private readonly Func<Process, Task> _reapStopped;
+    private readonly Action<Process> _terminate;
     private Process? _proc;
     private CancellationTokenRegistration? _ctReg;
+    private TaskCompletionSource? _stdoutEof;
+    private TaskCompletionSource? _stderrEof;
+    // Stop 不同步等待退出；新一轮启动必须等上一进程真正退出，而不只是摘掉引用。
+    private Task _stopping = Task.CompletedTask;
     private bool _disposed;
 
-    /// <summary>
-    /// true 表示当前这次 <see cref="Stop"/> 是**由取消令牌回调发起的**。
-    /// 那种情况下绝不能 <c>CancellationTokenRegistration.Dispose()</c> —— 它会等到
-    /// "正在执行的回调"结束，也就是等调用它自己，直接死锁（且常死在 UI 线程）。
-    /// </summary>
-    private bool _inCancelCallback;
+    public EventStreamService() : this(CreateStartInfo) { }
 
-    /// <summary>流是否正在运行（子进程活着且未 disposed）。</summary>
+    // 允许测试用短命令替代真实 wslc，避免启动引擎或依赖机器状态。
+    internal EventStreamService(Func<string?, ProcessStartInfo> createStartInfo,
+        Func<Process, Task>? reapStopped = null, Action<Process>? terminate = null)
+    {
+        _createStartInfo = createStartInfo;
+        _reapStopped = reapStopped ?? ReapStoppedAsync;
+        _terminate = terminate ?? Terminate;
+    }
+
+    /// <summary>本轮流尚未终止（自然退出由 Exited 回调确认）。</summary>
     public bool IsRunning
     {
-        get { lock (_gate) return _proc is { HasExited: false }; }
+        get { lock (_gate) return _proc is not null; }
     }
 
     /// <summary>每收到一条可解析事件时触发（在**后台线程**，订阅方需自行切 UI 线程）。</summary>
@@ -79,114 +91,195 @@ internal sealed class EventStreamService : IDisposable
     /// <exception cref="FileNotFoundException">找不到 wslc.exe（与其它 CLI 桥接一致的引导文案）。</exception>
     public void Start(string? since = null, CancellationToken ct = default)
     {
-        // 已取消的令牌：直接当「启动后立刻被取消」，不创建进程也不注册回调
-        // （已触发的 CancellationTokenRegistration 会让 Stop 陷入自我等待）。
-        if (ct.IsCancellationRequested) return;
-
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            if (_proc is { HasExited: false })
+            if (ct.IsCancellationRequested) return;
+            if (!_stopping.IsCompleted)
+                throw new InvalidOperationException("上一轮事件流仍在停止，请等待后重试。");
+            if (!_stopping.IsCompletedSuccessfully)
+                throw new InvalidOperationException("无法确认上一轮事件流已停止，拒绝重启。", _stopping.Exception?.GetBaseException());
+            if (_proc is not null)
                 throw new InvalidOperationException("事件流已在运行中，请先 Stop()。");
 
-            WslcCli.EnsureExe();
-
-            var psi = new ProcessStartInfo
-            {
-                FileName = WslcCli.ExePath,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                // 必须显式 UTF-8：GUI 进程没有控制台，.NET 默认按系统 ANSI 代码页
-                // 解码，含中文的 value（容器名）会整体乱码。
-                StandardOutputEncoding = System.Text.Encoding.UTF8,
-                StandardErrorEncoding = System.Text.Encoding.UTF8,
-            };
-            psi.ArgumentList.Add("events");
-            if (!string.IsNullOrWhiteSpace(since))
-            {
-                // 空串/纯空白视为「只要实时」，不传 --since（传空值 wslc 会报参数错误）。
-                psi.ArgumentList.Add("--since");
-                psi.ArgumentList.Add(since);
-            }
-
-            var proc = Process.Start(psi)
+            var proc = Process.Start(_createStartInfo(since))
                 ?? throw new InvalidOperationException("无法启动 wslc 进程。");
-
-            proc.OutputDataReceived += OnOutput;
-            proc.ErrorDataReceived += OnError;
-            proc.BeginOutputReadLine();
-            // ↓ 这一行不能省：见类注释「stderr 也必须并发排空」。
-            proc.BeginErrorReadLine();
-            proc.EnableRaisingEvents = true;
-            proc.Exited += OnExited;
-
             _proc = proc;
-            // 取消即停：与 WslcCli.RunAsync 的「取消即杀进程」安全网同构。
-            _ctReg = ct.CanBeCanceled
-                ? ct.Register(static state =>
+            _stdoutEof = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            _stderrEof = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            try
+            {
+                proc.OutputDataReceived += OnOutput;
+                proc.ErrorDataReceived += OnError;
+                // 先注册 Exited 再启用：短命进程可能早在这里之前就已退出。
+                proc.Exited += OnExited;
+                proc.BeginOutputReadLine();
+                proc.BeginErrorReadLine(); // stderr 必须与 stdout 并发排空
+
+                if (ct.CanBeCanceled)
                 {
-                    var s = (EventStreamService)state!;
-                    // 标记「正在令牌回调里」，让 Stop 跳过 reg.Dispose()（否则等自己 → 死锁）。
-                    s._inCancelCallback = true;
-                    try { s.Stop(); }
-                    finally { s._inCancelCallback = false; }
-                }, this)
-                : null;
+                    // 回调只停止它自己的进程，不会误杀已重启的新一轮。
+                    var reg = ct.Register(static state =>
+                    {
+                        var (service, process) = ((EventStreamService, Process))state!;
+                        service.Stop(process);
+                    }, (this, proc));
+                    // Register 在令牌已取消时可能同步执行回调。
+                    if (ReferenceEquals(_proc, proc)) _ctReg = reg;
+                    else reg.Unregister();
+                }
+                if (ReferenceEquals(_proc, proc)) proc.EnableRaisingEvents = true;
+            }
+            catch
+            {
+                Stop(proc);
+                throw;
+            }
         }
+    }
+
+    /// <summary>异步等上一轮结束后再启动；取消等待不会启动新进程。</summary>
+    public async Task StartAsync(string? since = null, CancellationToken ct = default)
+    {
+        while (true)
+        {
+            Task stopping;
+            lock (_gate)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                ct.ThrowIfCancellationRequested();
+                stopping = _stopping;
+                if (stopping.IsCompleted)
+                {
+                    // 在同一把锁下检查并创建进程，防止与 Stop/另一启动交错。
+                    Start(since, ct);
+                    return;
+                }
+            }
+            // 不占用 UI 线程；即使等待失败，也回到 Start 的统一失败分支。
+            try { await stopping.WaitAsync(ct).ConfigureAwait(false); }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch { /* Start 会提供明确错误，并拒绝并发重启。 */ }
+        }
+    }
+
+    private static ProcessStartInfo CreateStartInfo(string? since)
+    {
+        WslcCli.EnsureExe();
+        var psi = new ProcessStartInfo
+        {
+            FileName = WslcCli.ExePath,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            // GUI 进程没有控制台，必须显式 UTF-8 才能正确读取中文。
+            StandardOutputEncoding = System.Text.Encoding.UTF8,
+            StandardErrorEncoding = System.Text.Encoding.UTF8,
+        };
+        psi.ArgumentList.Add("events");
+        if (!string.IsNullOrWhiteSpace(since))
+        {
+            psi.ArgumentList.Add("--since");
+            psi.ArgumentList.Add(since);
+        }
+        return psi;
     }
 
     /// <summary>
     /// 停止事件流并回收子进程。<b>幂等</b>：未运行时直接返回，可安全在
-    /// <c>Stop</c>/<c>Dispose</c>/页面切换多处重复调用。
+    /// 用户停止监听或窗口关闭时重复调用；页面切换不停止监听。
     /// </summary>
-    public void Stop()
+    public void Stop() => Stop(expected: null);
+
+    private void Stop(Process? expected)
     {
         Process? proc;
         CancellationTokenRegistration? reg;
+        TaskCompletionSource? stopped = null;
+        Exception? terminationError = null;
         lock (_gate)
         {
+            if (expected is not null && !ReferenceEquals(expected, _proc)) return;
             proc = _proc;
             reg = _ctReg;
             _proc = null;
             _ctReg = null;
+            // 如果自然退出正在等待管道 EOF，让它尽快醒来并发现本轮已停止。
+            _stdoutEof?.TrySetResult();
+            _stderrEof?.TrySetResult();
+            _stdoutEof = null;
+            _stderrEof = null;
+            if (proc is not null)
+            {
+                Detach(proc);
+                // 先发布屏障；即使下面的进程树终止调用耗时，也不能启动下一轮。
+                stopped = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                _stopping = stopped.Task;
+                // 与摘除进程同锁，使并发的第二次 Stop 返回时也能确认已发起终止。
+                // Kill(true) 不等待退出，但进程树枚举是同步系统操作，耗时无法严格保证。
+                try { _terminate(proc); }
+                catch (Exception ex) { terminationError = ex; }
+            }
         }
-        if (reg is { } r && !_inCancelCallback)
-            r.Dispose();
+        // Unregister 非阻塞，既避免回调等待自己，也避免锁之间的相互等待。
+        if (reg is { } r) r.Unregister();
         if (proc is null) return;
-
-        // 处理器必须**同步**摘干净：Stop 返回之后再不该有事件打到订阅方（ViewModel）上，
-        // 这也是"已停止"对调用方的语义承诺。摘完之后才允许收尾异步化。
-        try
+        if (terminationError is null)
         {
-            proc.OutputDataReceived -= OnOutput;
-            proc.ErrorDataReceived -= OnError;
-            proc.Exited -= OnExited;
-        }
-        catch (InvalidOperationException)
-        {
-            // 进程已释放：无需处理。
-        }
-
-        // 杀进程 + 回收放在线程池上：Stop 多数时候由 UI 线程调用（切页 / 关窗 / 点停止），
-        // 而 Kill(entireProcessTree) 之后 WaitForExit(2000) 最长能把窗口冻住两秒。
-        ThreadPool.QueueUserWorkItem(static state =>
-        {
-            var p = (Process)state!;
             try
             {
-                if (!p.HasExited)
-                {
-                    // entireProcessTree：wslc 可能派生子进程，只杀父进程会留孤儿。
-                    p.Kill(entireProcessTree: true);
-                    p.WaitForExit(2000);
-                }
+                _ = CompleteReapingAsync(_reapStopped(proc), stopped!);
+                return;
             }
-            catch (InvalidOperationException) { /* 已退出/已释放 */ }
-            catch (System.ComponentModel.Win32Exception) { /* 无权限或刚退出，尽力而为 */ }
-            finally { p.Dispose(); }
-        }, proc);
+            catch (Exception ex) { terminationError = ex; }
+        }
+        // 无法确认终止时 fail closed；不得让下一轮与可能存活的旧进程并发。
+        AppLog.Warn("无法终止或回收事件监听进程，后续启动已禁用", terminationError);
+        stopped!.TrySetException(terminationError);
+        _ = Task.Run(proc.Dispose);
+    }
+
+    private void Detach(Process proc)
+    {
+        proc.OutputDataReceived -= OnOutput;
+        proc.ErrorDataReceived -= OnError;
+        proc.Exited -= OnExited;
+    }
+
+    private static void Terminate(Process proc)
+    {
+        if (proc.HasExited) return;
+        try { proc.Kill(entireProcessTree: true); }
+        catch (InvalidOperationException) when (proc.HasExited) { }
+        catch (System.ComponentModel.Win32Exception) when (proc.HasExited) { }
+    }
+
+    private static async Task CompleteReapingAsync(Task reaping, TaskCompletionSource stopped)
+    {
+        try
+        {
+            await reaping.ConfigureAwait(false);
+            stopped.TrySetResult();
+        }
+        catch (Exception ex)
+        {
+            AppLog.Warn("无法确认事件监听进程已停止，后续启动已禁用", ex);
+            stopped.TrySetException(ex);
+        }
+    }
+
+    private static Task ReapStoppedAsync(Process proc)
+    {
+        // 只在后台确认父进程退出；不等待被继承的 stdout/stderr 管道 EOF。
+        return Task.Run(() =>
+        {
+            try
+            {
+                while (!proc.HasExited) proc.WaitForExit(2000);
+            }
+            finally { proc.Dispose(); }
+        });
     }
 
     public void Dispose()
@@ -197,75 +290,91 @@ internal sealed class EventStreamService : IDisposable
             _disposed = true;
         }
         Stop();
-        EventReceived = null;
-        ErrorReceived = null;
-        Exited = null;
+        lock (_gate)
+        {
+            EventReceived = null;
+            ErrorReceived = null;
+            Exited = null;
+        }
     }
 
     // ---- 进程事件回调（均在后台线程）----
 
     private void OnOutput(object? sender, DataReceivedEventArgs e)
     {
-        // e.Data == null 表示 stdout 流结束（EOF）。
-        if (e.Data is null) return;
+        // 进程退出通知可能早于最后一行；自然退出前等待两条管道的 EOF。
+        if (e.Data is null)
+        {
+            lock (_gate)
+                if (ReferenceEquals(sender, _proc)) _stdoutEof?.TrySetResult();
+            return;
+        }
         // 解析失败返回 null（脏行不炸流），直接丢弃。
         var ev = EventLineParser.Parse(e.Data);
         if (ev is null) return;
-        try
+        lock (_gate)
         {
-            EventReceived?.Invoke(this, ev);
-        }
-        catch (Exception ex)
-        {
-            // 订阅方（ViewModel）抛异常绝不能反噬到流的读循环里。
-            Debug.WriteLine($"[wslcUI] 事件订阅方处理失败: {ex}");
+            if (_disposed || !ReferenceEquals(sender, _proc)) return;
+            try { EventReceived?.Invoke(this, ev); }
+            catch (Exception ex) { Debug.WriteLine($"[wslcUI] 事件订阅方处理失败: {ex}"); }
         }
     }
 
     private void OnError(object? sender, DataReceivedEventArgs e)
     {
+        if (e.Data is null)
+        {
+            lock (_gate)
+                if (ReferenceEquals(sender, _proc)) _stderrEof?.TrySetResult();
+            return;
+        }
         if (string.IsNullOrWhiteSpace(e.Data)) return;
         Debug.WriteLine($"[wslcUI] wslc events stderr: {e.Data}");
-        try
+        lock (_gate)
         {
-            ErrorReceived?.Invoke(this, e.Data);
-        }
-        catch (Exception ex)
-        {
-            Debug.WriteLine($"[wslcUI] 错误订阅方处理失败: {ex}");
+            if (_disposed || !ReferenceEquals(sender, _proc)) return;
+            try { ErrorReceived?.Invoke(this, e.Data); }
+            catch (Exception ex) { Debug.WriteLine($"[wslcUI] 错误订阅方处理失败: {ex}"); }
         }
     }
 
     private void OnExited(object? sender, EventArgs e)
     {
-        var proc = sender as Process;
+        if (sender is not Process proc) return;
         int code;
-        try { code = proc?.ExitCode ?? -1; }
-        catch (InvalidOperationException) { code = -1; }   // 进程已释放
-
-        bool userInitiated;
+        Task drained;
         lock (_gate)
         {
-            // Stop() 已把 _proc 置 null → 说明是用户主动停的，不该报「意外退出」。
-            userInitiated = _proc is null;
+            // 旧进程延迟到达的退出事件不能把新进程清空。
+            if (_disposed || !ReferenceEquals(proc, _proc)) return;
+            try { code = proc.ExitCode; }
+            catch (InvalidOperationException) { code = -1; }
+            drained = Task.WhenAll(_stdoutEof!.Task, _stderrEof!.Task);
+        }
+        _ = FinishNaturalExitAsync(proc, code, drained);
+    }
+
+    private async Task FinishNaturalExitAsync(Process proc, int code, Task drained)
+    {
+        // 子进程可能继承了管道句柄，不能无限等 EOF；正常退出则先送完尾部输出和错误。
+        try { await drained.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false); }
+        catch (TimeoutException) { }
+
+        CancellationTokenRegistration? reg;
+        lock (_gate)
+        {
+            if (_disposed || !ReferenceEquals(proc, _proc)) return;
             _proc = null;
+            reg = _ctReg;
+            _ctReg = null;
+            _stdoutEof = null;
+            _stderrEof = null;
+            Detach(proc);
+            try { Exited?.Invoke(this, code); }
+            catch (Exception ex) { Debug.WriteLine($"[wslcUI] 退出订阅方处理失败: {ex}"); }
         }
-        if (userInitiated || _disposed) return;
-
-        try
-        {
-            Exited?.Invoke(this, code);
-        }
-        catch (Exception ex)
-        {
-            Debug.WriteLine($"[wslcUI] 退出订阅方处理失败: {ex}");
-        }
-
-        // 自然退出（wslc 自己死了 / 被外部杀掉）这条路径也必须回收 Process 对象：
-        // Stop() 看到 _proc 已被这里置 null 会直接返回，没人再 Dispose 它，
-        // 非托管句柄只能等终处理器。与并发 Stop 的收尾撞上了可能抛异常 ——
-        // 这是后台线程，绝不能让它逃出去（未处理异常 = 整个应用崩）。
-        try { proc?.Dispose(); }
-        catch (Exception ex) { Debug.WriteLine($"[wslcUI] Process 回收竞态: {ex.Message}"); }
+        if (reg is { } r) r.Unregister();
+        // 已确认进程自然退出；在后台释放句柄而不阻塞事件回调。
+        _ = Task.Run(proc.Dispose);
     }
 }

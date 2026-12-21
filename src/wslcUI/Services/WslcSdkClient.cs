@@ -4,6 +4,7 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Runtime.InteropServices.WindowsRuntime;
 using System.Threading;
 using System.Threading.Tasks;
@@ -56,6 +57,10 @@ public sealed class WslcSdkClient : IWslcClient, IDisposable
 
     private Session? _session;
     private readonly SemaphoreSlim _gate = new(1, 1);
+    private readonly SemaphoreSlim _pullGate = new(1, 1);
+    private readonly object _lifetimeLock = new();
+    private bool _disposed;
+    private int _activePulls;
 
     public Task<bool> IsReadyAsync(CancellationToken ct = default)
     {
@@ -66,35 +71,39 @@ public sealed class WslcSdkClient : IWslcClient, IDisposable
 
     private async Task<Session> GetSessionAsync(CancellationToken ct)
     {
-        if (_session is not null)
-            return _session;
+        ct.ThrowIfCancellationRequested();
+        lock (_lifetimeLock)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_session is not null) return _session;
+        }
 
         await _gate.WaitAsync(ct);
         try
         {
-            if (_session is not null)
-                return _session;
-
-            // Session stores its own image namespace here (separate from the
-            // wslc CLI's WSL2 rootfs). ListImagesAsync bridges via the CLI
-            // AND merges with Session.GetImages() so the UI sees both.
-            Directory.CreateDirectory(_storagePath);
-            var settings = new SessionSettings("wslcUI", _storagePath)
+            lock (_lifetimeLock)
             {
-                CpuCount = 2U,
-                MemorySizeInMB = 2048U,
-            };
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                ct.ThrowIfCancellationRequested();
+                if (_session is not null) return _session;
 
-            var session = new Session(settings);
-            // 2.9.9: surface session-level lifecycle events instead of
-            // swallowing them silently.
-            session.Terminated += reason =>
-                System.Diagnostics.Debug.WriteLine($"[wslcUI] session terminated: {reason}");
-            session.ProcessCrashed += info =>
-                System.Diagnostics.Debug.WriteLine($"[wslcUI] process crashed: {info.ProcessName} (pid {info.Pid})");
-            session.Start();
-            _session = session;
-            return session;
+                // SDK sessions have their own image namespace, separate from CLI.
+                Directory.CreateDirectory(_storagePath);
+                var settings = new SessionSettings("wslcUI", _storagePath)
+                {
+                    CpuCount = 2U,
+                    MemorySizeInMB = 2048U,
+                };
+
+                var session = new Session(settings);
+                session.Terminated += reason =>
+                    System.Diagnostics.Debug.WriteLine($"[wslcUI] session terminated: {reason}");
+                session.ProcessCrashed += info =>
+                    System.Diagnostics.Debug.WriteLine($"[wslcUI] process crashed: {info.ProcessName} (pid {info.Pid})");
+                session.Start();
+                _session = session;
+                return session;
+            }
         }
         finally
         {
@@ -144,13 +153,63 @@ public sealed class WslcSdkClient : IWslcClient, IDisposable
         IProgress<(string Status, long Current, long Total)>? progress = null,
         CancellationToken ct = default)
     {
-        var session = await GetSessionAsync(ct);
-        var pull = session.PullImageAsync(new PullImageOptions(reference));
-        if (progress is not null)
+        // The WinRT wrapper calls the synchronous native WslcPullSessionImage.
+        // Canceling the projection does not establish that native work stopped.
+        // Serialize pulls and keep the session alive until the actual operation
+        // completes; cancellation is honored while waiting/before starting only.
+        await _pullGate.WaitAsync(ct);
+        Session? session = null;
+        var leased = false;
+        try
         {
-            pull.Progress = (_, p) => progress!.Report((p.Status.ToString(), (long)p.CurrentBytes, (long)p.TotalBytes));
+            session = await GetSessionAsync(ct);
+            lock (_lifetimeLock)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                ct.ThrowIfCancellationRequested();
+                _activePulls++;
+                leased = true;
+            }
+
+            var pull = session.PullImageAsync(new PullImageOptions(reference));
+            if (progress is not null)
+            {
+                // Even if installing/dispatching progress fails, the native pull
+                // may already be running. Keep the lease and await it to completion.
+                try
+                {
+                    pull.Progress = (_, p) =>
+                    {
+                        try { progress.Report((p.Status.ToString(), (long)p.CurrentBytes, (long)p.TotalBytes)); }
+                        catch { /* Progress observers must not interrupt the SDK callback. */ }
+                    };
+                }
+                catch (Exception ex)
+                {
+                    System.Diagnostics.Debug.WriteLine($"[wslcUI] pull progress unavailable: {ex.Message}");
+                }
+            }
+            await pull;
         }
-        await pull;
+        finally
+        {
+            Session? terminate = null;
+            if (leased)
+            {
+                lock (_lifetimeLock)
+                {
+                    _activePulls--;
+                    if (_disposed && _activePulls == 0)
+                    {
+                        terminate = _session;
+                        _session = null;
+                    }
+                }
+            }
+            if (terminate is not null)
+                try { terminate.Terminate(); } catch { /* best effort */ }
+            _pullGate.Release();
+        }
     }
 
     public async Task<string> RunAndCaptureAsync(string image, string[] command, CancellationToken ct = default)
@@ -211,37 +270,146 @@ public sealed class WslcSdkClient : IWslcClient, IDisposable
         WslcCli.DeleteContainerAsync(name, ct);
 
     /// <summary>
-    /// Removes an image. Namespace-aware since SDK 2.9.9: images pulled through
-    /// the SDK session live in the session's own storage (invisible to `wslc image
-    /// rm`) and are deleted via <c>Session.DeleteImage</c>; everything else still
-    /// goes through the CLI bridge.
+    /// Removes an image only after both unmerged namespaces have been checked.
+    /// This reference-only API cannot bind a selection to an immutable identity;
+    /// either store can change after the checks and before the actual deletion.
     /// </summary>
-    public async Task DeleteImageAsync(string reference, CancellationToken ct = default)
-    {
-        Session? session = null;
-        try { session = await GetSessionAsync(ct); }
-        catch { /* session unavailable; fall through to the CLI bridge */ }
+    public Task DeleteImageAsync(string reference, CancellationToken ct = default) =>
+        DeleteImageAsync(reference, GetSessionAsync,
+            session => session.GetImages().Select(i => i.Name).ToList(),
+            WslcCli.ListImageReferencesStrictAsync,
+            (session, name) => session.DeleteImage(name), WslcCli.DeleteImageAsync, ct);
 
-        if (session is not null)
+    // Delegates exercise the same routing path without starting either backend.
+    internal static async Task DeleteImageAsync<TSession>(
+        string reference, Func<CancellationToken, Task<TSession>> getSession,
+        Func<TSession, IReadOnlyList<string>> getSessionImages,
+        Func<CancellationToken, Task<IReadOnlyList<string>>> getCliImages,
+        Action<TSession, string> deleteSessionImage,
+        Func<string, CancellationToken, Task> deleteCli, CancellationToken ct)
+        where TSession : class
+    {
+        var (session, sdkMatches, cliMatches) = await InspectImageNamespacesAsync(
+            reference, getSession, getSessionImages, getCliImages, ct);
+        if (sdkMatches.Count + cliMatches.Count != 1)
+            throw new InvalidOperationException("镜像引用不存在或在命名空间中有歧义，已拒绝删除。");
+
+        var actualName = sdkMatches.Count == 1 ? sdkMatches[0] : cliMatches[0];
+        // Ignore-case and registry alias matching detects conflicts, but must not
+        // route a differently displayed row to the wrong namespace on its own.
+        EnsureSameDisplayedReference(reference, actualName);
+        ct.ThrowIfCancellationRequested();
+        if (sdkMatches.Count == 1)
         {
-            var sdkImage = session.GetImages().FirstOrDefault(i =>
-                string.Equals(i.Name, reference, StringComparison.OrdinalIgnoreCase));
-            if (sdkImage is not null)
+            // DeleteImage is synchronous: after it starts cancellation cannot
+            // establish that the SDK has stopped or undo a completed deletion.
+            try
             {
-                try
-                {
-                    session.DeleteImage(reference);
-                }
-                catch (Exception ex) when (ex is System.Runtime.InteropServices.COMException or InvalidOperationException)
-                {
-                    // e.g. 0x80070020: the image is referenced by a running container.
-                    throw new InvalidOperationException($"删除会话镜像失败: {ex.Message}", ex);
-                }
-                return;
+                deleteSessionImage(session, actualName);
             }
+            catch (Exception ex) when (ex is System.Runtime.InteropServices.COMException or InvalidOperationException)
+            {
+                // e.g. 0x80070020: the image is referenced by a running container.
+                throw new InvalidOperationException($"删除会话镜像失败: {ex.Message}", ex);
+            }
+            return;
         }
 
-        await WslcCli.DeleteImageAsync(reference, ct);
+        await deleteCli(reference, ct);
+    }
+
+    private static async Task<(TSession Session, List<string> SdkMatches, List<string> CliMatches)>
+        InspectImageNamespacesAsync<TSession>(string reference,
+            Func<CancellationToken, Task<TSession>> getSession,
+            Func<TSession, IReadOnlyList<string>> getSessionImages,
+            Func<CancellationToken, Task<IReadOnlyList<string>>> getCliImages,
+            CancellationToken ct, bool entireSdkRepository = false) where TSession : class
+    {
+        ct.ThrowIfCancellationRequested();
+        var key = CanonicalImageReference(reference);
+        var session = await getSession(ct)
+            ?? throw new InvalidOperationException("无法检查会话镜像，已拒绝操作。");
+        ct.ThrowIfCancellationRequested();
+        var sdkNames = getSessionImages(session)
+            ?? throw new InvalidOperationException("无法检查会话镜像列表，已拒绝操作。");
+        ct.ThrowIfCancellationRequested();
+        // Evaluate all names (including ones hidden by the UI's ID merge).
+        var sdkMatches = MatchingReferences(sdkNames, key, entireSdkRepository);
+        ct.ThrowIfCancellationRequested();
+        var cliNames = await getCliImages(ct)
+            ?? throw new InvalidOperationException("无法检查 CLI 镜像列表，已拒绝操作。");
+        ct.ThrowIfCancellationRequested();
+        var cliMatches = MatchingReferences(cliNames, key);
+        ct.ThrowIfCancellationRequested();
+        return (session, sdkMatches, cliMatches);
+    }
+
+    private static List<string> MatchingReferences(IReadOnlyList<string> names, string key, bool entireRepository = false)
+    {
+        var matches = new List<string>();
+        foreach (var name in names)
+        {
+            var candidate = CanonicalImageReference(name);
+            var expected = key;
+            if (entireRepository)
+            {
+                candidate = candidate[..candidate.LastIndexOf(':')];
+                expected = expected[..expected.LastIndexOf(':')];
+            }
+            if (string.Equals(candidate, expected, StringComparison.OrdinalIgnoreCase))
+                matches.Add(name);
+        }
+        return matches;
+    }
+
+    private static void EnsureSameDisplayedReference(string requested, string actual)
+    {
+        var (requestedRepo, requestedTag) = SplitName(requested);
+        var (actualRepo, actualTag) = SplitName(actual);
+        if (!string.Equals(requestedRepo + ":" + requestedTag, actualRepo + ":" + actualTag,
+                StringComparison.Ordinal))
+            throw new InvalidOperationException("镜像名称与所选引用不一致，已拒绝操作。");
+    }
+
+    // Conservative subset of named references. Reject digests, dangling rows,
+    // abbreviations and malformed names instead of guessing. Docker Hub's
+    // familiar aliases and implicit latest are treated as possible collisions.
+    internal static string CanonicalImageReference(string name)
+    {
+        if (string.IsNullOrEmpty(name) || name.Length > 384 || name.Contains("...", StringComparison.Ordinal))
+            throw new InvalidOperationException("无法可靠识别镜像引用，已拒绝操作。");
+        var (repo, tag) = SplitName(name);
+        if (repo.Length == 0 || repo.Length > 255 ||
+            !Regex.IsMatch(tag, @"\A[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}\z", RegexOptions.CultureInvariant))
+            throw new InvalidOperationException("无法可靠识别镜像引用，已拒绝操作。");
+        var parts = repo.Split('/');
+        for (var i = 0; i < parts.Length; i++)
+        {
+            var isRegistry = i == 0 && parts.Length > 1 &&
+                (parts[0].Contains('.') || parts[0].Contains(':') ||
+                 parts[0].Equals("localhost", StringComparison.OrdinalIgnoreCase));
+            var pattern = isRegistry ? @"\A[A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)*(?::[0-9]+)?\z"
+                : @"\A[A-Za-z0-9]+(?:[._-]+[A-Za-z0-9]+)*\z";
+            if (!Regex.IsMatch(parts[i], pattern, RegexOptions.CultureInvariant))
+                throw new InvalidOperationException("无法可靠识别镜像引用，已拒绝操作。");
+        }
+
+        // Bare hexadecimal names and sha256:<hex> can also be interpreted as IDs.
+        if ((parts.Length == 1 && Regex.IsMatch(repo, @"\A[0-9a-fA-F]{12,64}\z") && !name.Contains(':')) ||
+            (repo.Equals("sha256", StringComparison.OrdinalIgnoreCase) && Regex.IsMatch(tag, @"\A[0-9a-fA-F]{12,64}\z")))
+            throw new InvalidOperationException("镜像 ID 不能用作引用路由，已拒绝操作。");
+
+        var firstIsRegistry = parts.Length > 1 &&
+            (parts[0].Contains('.') || parts[0].Contains(':') ||
+             parts[0].Equals("localhost", StringComparison.OrdinalIgnoreCase));
+        if (!firstIsRegistry) repo = "docker.io/" + (parts.Length == 1 ? "library/" : "") + repo;
+        else if (parts[0].Equals("index.docker.io", StringComparison.OrdinalIgnoreCase) ||
+                 parts[0].Equals("registry-1.docker.io", StringComparison.OrdinalIgnoreCase))
+            repo = "docker.io/" + string.Join("/", parts.Skip(1));
+        if (repo.StartsWith("docker.io/", StringComparison.OrdinalIgnoreCase) &&
+            repo.IndexOf('/', "docker.io/".Length) < 0)
+            repo = "docker.io/library/" + repo["docker.io/".Length..];
+        return repo + ":" + tag;
     }
 
     // ---- image build (no SDK projection for Dockerfile builds → CLI bridge) ----
@@ -317,19 +485,41 @@ public sealed class WslcSdkClient : IWslcClient, IDisposable
         string? since, CancellationToken ct = default) =>
         WslcCli.ListEventsAsync(since, ct);
 
-    // ---- 镜像 push/tag/save/load/import（CLI bridge：SDK 3.0.1 无这些投影）----
-    // ⚠️ 命名空间限制同 prune：CLI 只作用于 CLI 命名空间（wslc 会话的 dockerd），
-    // 碰不到 SDK 自己 storagePath 下的 session 镜像。
+    // ---- 镜像 push/tag/save/load/import（CLI bridge）----
+    // CLI operates on a separate namespace. Push/tag check the unmerged SDK
+    // list as well as the CLI list, but cannot eliminate reference-only races.
     public Task PushImageAsync(
         string reference,
         bool allTags = false,
         bool quiet = false,
         IProgress<string>? progress = null,
         CancellationToken ct = default) =>
-        WslcCli.PushImageAsync(reference, allTags, quiet, progress, ct);
+        ExecuteCliImageOperationAsync(reference, allTags, GetSessionAsync,
+            session => session.GetImages().Select(i => i.Name).ToList(),
+            WslcCli.ListImageReferencesStrictAsync,
+            (name, token) => WslcCli.PushImageAsync(name, allTags, quiet, progress, token), ct);
 
     public Task TagImageAsync(string source, string target, CancellationToken ct = default) =>
-        WslcCli.TagImageAsync(source, target, ct);
+        ExecuteCliImageOperationAsync(source, false, GetSessionAsync,
+            session => session.GetImages().Select(i => i.Name).ToList(),
+            WslcCli.ListImageReferencesStrictAsync,
+            (name, token) => WslcCli.TagImageAsync(name, target, token), ct);
+
+    internal static async Task ExecuteCliImageOperationAsync<TSession>(
+        string reference, bool allTags, Func<CancellationToken, Task<TSession>> getSession,
+        Func<TSession, IReadOnlyList<string>> getSessionImages,
+        Func<CancellationToken, Task<IReadOnlyList<string>>> getCliImages,
+        Func<string, CancellationToken, Task> operation, CancellationToken ct)
+        where TSession : class
+    {
+        var (_, sdkMatches, cliMatches) = await InspectImageNamespacesAsync(
+            reference, getSession, getSessionImages, getCliImages, ct, allTags);
+        if (sdkMatches.Count != 0 || cliMatches.Count != 1)
+            throw new InvalidOperationException("镜像引用不存在或与会话镜像有歧义，已拒绝 CLI 操作。");
+        EnsureSameDisplayedReference(reference, cliMatches[0]);
+        ct.ThrowIfCancellationRequested();
+        await operation(reference, ct);
+    }
 
     public Task<string> SaveImagesAsync(
         IReadOnlyList<string> references, string outputPath, CancellationToken ct = default) =>
@@ -376,9 +566,20 @@ public sealed class WslcSdkClient : IWslcClient, IDisposable
 
     public void Dispose()
     {
-        try { _session?.Terminate(); } catch { /* best effort */ }
-        _session = null;
-        _gate.Dispose();
+        Session? terminate = null;
+        lock (_lifetimeLock)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            if (_activePulls == 0)
+            {
+                terminate = _session;
+                _session = null;
+            }
+        }
+        if (terminate is not null)
+            try { terminate.Terminate(); } catch { /* best effort */ }
+        // Waiters may still be using the semaphores; do not dispose them here.
     }
 
     // ---- helpers ----

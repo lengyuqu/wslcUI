@@ -27,7 +27,8 @@ wslcUI 的差异化在于**走 SDK + CLI 双通道**（对 SDK/CLI 命名空间�
 **真 TTY 终端**（ConPTY + XTerm.NET cell 渲染，非日志尾巴）、**容器内文件浏览**、
 **实时 CPU / 内存曲线**、**挂载关联双向视图**、**端点面板**、**容器事件实时流**
 （带过滤 / 暂停显示，事件驱动自动刷新列表）、以及**占用统计 + 一键清理**。
-卷 / 网络创建支持**标签**（`wslc -l`），镜像支持**多选批量删除**，拉取 / 推送 / 构建可**随时取消**；
+卷 / 网络创建支持**标签**（`wslc -l`），镜像支持**多选批量删除**；推送 / 构建可请求取消，
+SDK 拉取开始后可能无法中断，会保持忙碌并等待实际结果；
 应用自身带**系统日志**（`%LOCALAPPDATA%\wslcUI\logs`，按天分文件、自动清理），排障有据可查。
 
 ### 对标社区同行的取舍（2026-10-02 核实）
@@ -45,7 +46,7 @@ wslc 3.0.x GA 公告点名的社区项目里有两个同构 GUI 客户端。逐�
 | 活动流过滤 / 暂停显示 + 事件驱动自动刷新 | ✅ | 交互对齐 wslstack 事件面板 |
 | 批量操作（Select 模式） | ✅ | 容器 + **镜像批量删除** |
 | 卷 / 网络创建标签（`wslc -l`） | ✅ | 每行 `KEY=VALUE`，带校验 |
-| 拉取 / 推送 / 构建任务取消 | ✅ | 取消即杀 wslc 进程树 |
+| 拉取 / 推送 / 构建任务取消 | ⚠️ | CLI 推送/构建尝试结束进程树；SDK 拉取开始后可能无法中断 |
 | 镜像出向（push / tag / save / load / import） | ✅ | 竞品亦具备 |
 | 容器仓库登录 | ✅ | `--password-stdin`，不落盘 |
 | `container export` / `kill`、`network connect`/`disconnect` | ✅ | — |
@@ -123,19 +124,30 @@ bash scripts/build-installer.sh     # 产物：bin/installer/wslcUI-<版本>-set
 - 默认接入真实 wslc(`WslcSdkClient`)。
 - 没有 WSL 也想跑界面：在 `App.xaml.cs` 把
   `AddSingleton<IWslcClient, WslcSdkClient>()` 换成 `FakeWslcClient`，
-  即可离线开发 XAML / ViewModel。
+  可使用假数据开发 XAML / ViewModel。**这不是完全隔离模式**：活动事件流仍直接调用真实
+  `wslc events`，终端等独立入口也可能使用真实后端；主题设置和日志仍写入用户目录。
+  需要完全隔离的验收环境时，应另行禁用这些入口并隔离设置和日志。
+
+### 身份与统计限制
+
+容器操作、日志和挂载查询优先使用捕获并复核的容器 ID，避免同名重建时误用旧选择；
+统计行必须与当前容器列表中的名称和 ID 唯一匹配才会显示或计入汇总。后端未提供可靠 ID、
+出现歧义或列表尚未刷新时，相关统计和采样会保守隐藏，而不是按名称猜测。
+短 ID 是前缀匹配，不能排除不同时刻的前缀碰撞；名称型网络操作也无法消除后端同名替换竞态。
+真实后端对各容器命令的短 ID 兼容性应在隔离测试资源上验证。
 
 ## 已知缺口
 
-- `WslcSdkClient` 中**容器列举 / 按名启停 / 删除 / 日志 / inspect**、**网络 / 卷整套 CRUD**、**资源监控 stats**、**镜像构建**、**交互式终端**
+- `WslcSdkClient` 中**容器列举 / 启停 / 删除 / 日志 / inspect**、**网络 / 卷整套 CRUD**、**资源监控 stats**、**镜像构建**、**交互式终端**
   均桥接 `wslc` CLI（`WslcCli.cs` / `Services/ConPty.cs`）。**3.1.0 SDK 已补上一批投影**（`Session.OpenContainer` /
   `Container.Inspect` / `Container.Connect|DisconnectNetwork` / `Session.GetNetworks|CreateNetwork|DeleteNetwork` /
   `Session.CreateVhdVolume|DeleteVhdVolume` / `Session.Authenticate` / `Tag|Push|Import|LoadImage`），
   但**这些新投影落在 SDK 自己的命名空间**（`%LOCALAPPDATA%\wslcUI\session`），与 `wslc` CLI 的 WSL2 命名空间
-  **互不可见**（SDK 建的容器 CLI 看不到，CLI 的容器 `OpenContainer` 也打不开）—— 本 UI 管理的是 CLI 命名空间的资源，
-  所以这批 API 目前**用不上**；且 SDK 仍无 `Session.GetContainers()` 全量列举、无 stats / logs / build 投影。
+  **互不可见**（SDK 建的容器 CLI 看不到，CLI 的容器 `OpenContainer` 也打不开）—— 本 UI 的容器、网络和卷管理针对 CLI 命名空间，
+  相应 SDK 投影不能用于这些 CLI 资源；SDK 仍无 `Session.GetContainers()` 全量列举、无 stats / logs / build 投影。
   因此 CLI 桥继续保留，SDK 原生化**不是**待办（见 AGENTS.md 第 6 节「命名空间隔离」）。
   其余 SDK 覆盖的操作（镜像拉取 / 运行）继续走 SDK；**镜像列举是 SDK 与 CLI 两个命名空间的合并去重**——二者互不可见，只取其一都会漏。
+  删除、打标签及推送前会检查两侧未合并的引用，无法确认或存在歧义时拒绝操作；严格解析遇到未知格式或不可识别镜像行也会拒绝。检查与实际操作之间仍有竞态，不能替代端到端的来源和 ID 绑定。
 - 资源监控（`wslc stats` + `WslcCli.ParseStats`，表格解析）已实现，列表为单次快照、「刷新统计」按钮独立触发。wslc 3.1.0 仍不接受 docker 的 `--no-stream` 标志——默认就是一次性快照。
   ⚠️ **必须带 `-a`**（2026-10-02 实测修正）：`wslc stats` **不带参数时只返回一个容器**，统计页此前因此永远只显示 1 行 —— 存量 bug，已改为 `stats -a`（返回全部容器，含已停止的，其值为真实的 0）。
 - **统计页实时曲线（2026-10-02 新增）**：wslc 的 stats 不流式，所以「开始采样」按钮每 3 秒轮询一次 `wslc stats -a --format json` 并自己攒历史（每容器最多 60 点）。详情面板按选中容器画 **CPU / 内存两条独立曲线**（刻意不叠在一张图里 —— 各自按本批最大值缩放，叠起来会诱使人跨曲线比高度）。曲线逻辑是纯函数 `Services/SparklineGeometry.cs`（不依赖任何 UI 类型，可单测）。离开统计页自动停采样。
@@ -172,13 +184,13 @@ bash scripts/build-installer.sh     # 产物：bin/installer/wslcUI-<版本>-set
   **没有「导出全部」**；`load` 用 `-i`；`import` 的 tar 是**必填位置参数**且**没有 `-o`**。
   **登录必须走 `--password-stdin`** —— `-p` 会把密码暴露在进程命令行上；
   密码只经管道进子进程，不落盘、不进日志、不进异常消息。
-- **容器内文件浏览（2026-10-02 新增）**：独立窗口 `ContainerFilesWindow`（对标 Docker Desktop 的 Container File Explorer 的**子集**：浏览 / 上传 / 下载 / 删除，不含在线编辑）。列目录走 `wslc exec <name> ls -la <path>`，搬文件走 `wslc container cp`。仅对**运行中**容器可用（`exec` 需要容器在跑）。
+- **容器内文件浏览（2026-10-02 新增）**：独立窗口 `ContainerFilesWindow`（对标 Docker Desktop 的 Container File Explorer 的**子集**：浏览 / 上传 / 下载 / 删除，不含在线编辑）。列目录走 `wslc exec <id> ls -la <path>`，搬文件走 `wslc container cp`；目标身份在异步边界复验。仅对**运行中**容器可用，ID 参数的真实后端兼容性仍待隔离环境验证。
   ⚠️ **wslc 的 `container cp` 与 docker 语义不同**（实测 2026-10-02）：上传目标**必须是容器内已存在的目录**且**不能指定目标文件名**；`cp file ctr:/tmp/new.txt` 会报 `ERROR_PATH_NOT_FOUND`，`cp - ctr:/tmp/new.txt`（stdin 形态）同理。因此 UI 只提供「上传到当前目录」，文件名沿用本地文件名。
 - 镜像构建（`wslc build -t <tag> <context>`，`WslcCli.BuildImageAsync`，逐行流式回传日志）已实现，「构建」页含上下文目录选择 + 标签 + 滚动日志。
-- 容器挂载关联（`wslc inspect <name> --format json` → `Mounts[]`，`WslcCli.InspectContainerAsync`）已实现：容器列表「卷」列 + 详情面板「挂载」区块 + 卷页的反向被引清单；选中容器时按需异步拉取而非并入主刷新（避免 N+1），并有独立取消源防快速切换选中导致的陈旧回填。
+- 容器挂载关联（`wslc inspect <id> --format json` → `Mounts[]`，`WslcCli.InspectContainerAsync`）已实现：容器列表「卷」列 + 详情面板「挂载」区块 + 卷页的反向被引清单；选中容器时按需异步拉取而非并入主刷新（避免 N+1），并有独立取消源和身份复验防止陈旧回填。
 - **维护页（磁盘占用 + 一键清理，2026-10-02 新增）**已实现：4 张占用卡片 + 5 条清理命令（已停止容器 / 悬空镜像 / 全部未用镜像 / 未使用网络 / 未使用卷）+ CLI 原始输出区，破坏性操作全部走确认对话框。
   ⚠️ **占用合计只覆盖镜像** —— wslc **没有** `system df` 之类的总占用命令；`wslc volume list --format json` 的 `Size` 恒为 `"N/A"`；容器大小只以 `0B (虚拟 451MB)` 这种混合形态出现在 `list -a --size`（解析脆弱，刻意不采）。因此容器/卷只显示**数量**而非体积；若某个镜像 SIZE 解析失败，合计前缀加 `≥` 明示是下界。
-- 交互式终端已实现且**已真机联调**：`wslc exec -it <name> /bin/sh`（容器内起新进程）与 `wslc attach <name>`（附加到运行中容器的现有前台进程），经 Windows Pseudoconsole（`Services/ConPty.cs`）给容器真 TTY；渲染走 **XTerm.NET（VT 解析 + cell 缓冲）+ 自研 WinUI 渲染层**（`Terminal/TerminalView.cs`，256 色 / 真彩色 / bold / inverse / CJK 双宽），选型见 [docs/TERMINAL-RENDER-DECISION.md](docs/TERMINAL-RENDER-DECISION.md)。输入侧为**真键盘转发**（`Terminal/TerminalInputMapper.cs`：KeyDown / 字符 / 粘贴直达 PTY stdin，Ctrl/Alt 组合键自合成），非 InputBox 整行发送。
+- 交互式终端：`wslc exec -it <id> /bin/sh`（容器内起新进程）与 `wslc attach <id>`（附加到运行中容器的现有前台进程），经 Windows Pseudoconsole（`Services/ConPty.cs`）给容器真 TTY；渲染走 **XTerm.NET（VT 解析 + cell 缓冲）+ 自研 WinUI 渲染层**（`Terminal/TerminalView.cs`，256 色 / 真彩色 / bold / inverse / CJK 双宽），选型见 [docs/TERMINAL-RENDER-DECISION.md](docs/TERMINAL-RENDER-DECISION.md)。输入侧为**真键盘转发**（`Terminal/TerminalInputMapper.cs`：KeyDown / 字符 / 粘贴直达 PTY stdin，Ctrl/Alt 组合键自合成），非 InputBox 整行发送。名称参数曾真机联调；改用 ID 后的真实后端兼容性仍待验证。
   ⚠️ 开发机（Win11 26200.9278 insider）存在**机器级 ConPTY 故障**：任何 PTY 子进程 `0xC0000142` 启动即死（三重实验定责系统，与 wslcUI 无关）。开窗前的 `PseudoConsole.ProbeHealth()` 预检会拦下并弹诊断，不会开出一个黑屏死窗口。
 - **SDK 锁 `Microsoft.WSL.Containers` 3.1.0，对齐 wslc 3.1.0 CLI**（2026-12-13 升级）。
   nuget.org 的发布序列是 `2.9.3 / 2.9.9 / 3.0.1 / 3.0.3 / 3.0.5 / 3.1.0` —— 3.1.0 起 SDK 不再滞后于 runtime 补丁号。
