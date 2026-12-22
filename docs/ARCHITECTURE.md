@@ -19,6 +19,45 @@
 > 以及 `wslc build -t <tag> <context>`（镜像构建）/ `wslc exec -it <name> /bin/sh` 与 `wslc attach <name>`（交互式终端，经 ConPTY 真 TTY）。
 > 属于对"API 优先"的有据例外，不是退回到"用 CLI 封装一切"。
 
+## 1.1 v1.6.0 架构决策：镜像来源与持久化容器创建
+
+### 决策：方案 A（默认会话统一到 wslc CLI）
+
+SDK `Session` 使用自己的 `storagePath`（`%LOCALAPPDATA%\wslcUI\session`），与 CLI 默认会话（WSL2 命名空间）**互不可见**。v1.5.1 的“SDK 镜像 + CLI 容器管理”组合导致普通用户拉取的镜像无法直接用于 GUI 创建容器。v1.6.0 明确采用 **方案 A**：
+
+- **CLI 默认会话**：普通用户的默认镜像拉取（`wslc pull`，流式输出、不确定进度、取消时终止进程树）、已有 CLI 镜像 / 构建镜像的运行，以及**持久化容器创建与运行**（`wslc create` / `wslc run -d`）。创建的容器可被 `wslc list -a --no-trunc` 查看，关闭 wslcUI 后仍然存在（CLI 进程与容器归 WSL 引擎管理，不由应用 Dispose 停止）。
+- **SDK 会话**：保留 `Session.GetImages()` 的镜像列举、`Session.DeleteImage` 的 SDK 命名空间删除，以及 `RunAndCaptureAsync` 的**一次性执行**能力（执行后自动删除，仅用于原语义，不复用来创建持久化容器）。不自动修改或迁移 SDK Session 已有镜像/存储。
+- **不合并镜像命名空间**：`ImageInfo` 增加 `SourceKind`（`CliDefaultSession` / `SdkSession`）、`Session`、完整 `Id`、完整 `Digest`；`ImageIdentity` 以 `来源|会话|完整ID|摘要|Repository|Tag|Reference` 作为业务键。CLI 用 `wslc images --no-trunc --digests` 获取完整 ID/摘要，SDK 用 `Sha256` 获取完整摘要；同一 ID 的多标签完整保留，不再按短 ID 去重合并。
+- **来源查询失败**：`WslcSdkClient.ListImagesDetailedAsync` 分别查询两个来源，单个来源失败时保留另一来源并返回 `ImageSourceWarning`，镜像页显示警告；两个来源都失败才抛错（不把失败当作资源不存在）。
+- **SDK 独有镜像**：UI 标明 `SDK 会话` 及不可直接创建持久化容器的原因，禁用“运行/推送/打标签”；提供显式确认的“在默认会话重新拉取”（`PullToDefaultSessionCommand`），说明需要重新下载及额外磁盘占用，绝不自动重新下载，也不将同名镜像当作同一份内容。
+- **来源感知操作**：真实镜像的删除/推送/打标签走 `ImageInfo` 重载；CLI 来源先严格查询 CLI 镜像表并复验完整身份；SDK 来源只在 SDK 会话按完整 ID/摘要/引用精确匹配后删除；不跨命名空间回退。v1.5.1 的严格路由静态方法与测试保留，`SourceKind=Unknown` 的旧测试对象保留兼容路径。
+
+### 容器创建参数、校验与命令构建
+
+- `Models/ContainerCreateOptions.cs` 及端口/卷/环境变量/重启策略模型保存结构化参数；未设置的可选项不传给 CLI（`--rm` 默认关闭，`--restart` 默认不传，`--pull missing` 默认不传，GPU 默认不使用）。
+- `Services/ContainerCommandBuilder.cs` 是独立纯逻辑组件：输出 `ContainerCommandPlan.Arguments`（`IReadOnlyList<string>`）；执行层只用 `ProcessStartInfo.ArgumentList` 逐参数传递，禁止字符串拼接/`cmd.exe`/PowerShell 二次解析。每个参数独立传递，保留空格、中文、引号、盘符、反斜杠、`=` 和特殊字符；不会自动添加 `/bin/sh -c`。
+- `Services/ContainerCommandPreview.cs` 只负责 PowerShell 风格展示/复制；敏感环境变量默认替换为 `KEY=••••••` 并附“不可直接执行”提示；实际执行不解析预览字符串。
+- `Services/ContainerOptionsValidator.cs` 是独立纯逻辑校验器：区分 Error / Warning / Info 并定位字段；覆盖镜像来源、名称冲突、端口范围/重复/协议区分、网络、IPv4、卷/目录、容器 Linux 路径、环境变量/标签、CPU/内存/共享内存、重启与自动删除互斥、健康检查完整性等。错误阻断提交；警告/提示不阻断。
+- **持久化 create/run**：`Services/WslcCli.ContainerRun.cs` 使用唯一临时 `--cidfile` 获取可信 ID（退出/取消后读文件并清理临时文件），并查询 `wslc list -a --no-trunc` 按可信 ID 精确核对（仅在用户显式填写名称且无 ID 时按精确名称核对；不猜最新/第一行）。区分：仅创建成功、创建并启动成功、已创建但启动失败、已启动但立即退出、失败、取消、结果待确认；`--rm` 不默认启用；取消时尽力终止进程树并**等待回收后重新查询**，已创建容器保留且不自动删除，不自动重试结果不确定的 create/run。CLI 成功但后续列表刷新失败时保持“创建成功”的结论并提示手动刷新。
+
+### 创建窗口与主壳协作
+
+- `ContainerCreateWindow.xaml(.cs)` + `ViewModels/ContainerCreateViewModel.cs`：独立 WinUI 3 窗口（1000×860，可缩放），5 个配置页（基本配置 / 端口与网络 / 存储挂载 / 环境变量 / 高级配置）+ 底部可展开命令预览 + 固定可见主操作按钮。ViewModel 不直接启动 wslc；复杂校验/命令构建/参数模型在 Services。
+- 入口：容器页工具栏“创建容器”、容器空态“创建第一个容器”、镜像页“运行”、镜像详情“运行此镜像”、构建成功后“运行此镜像”；从镜像/构建入口进入自动带入镜像并校验来源，SDK 独有镜像会被阻断并给出原因。
+- 提交时通过 `MainViewModel.TryBeginCreateOperation` 占用与主刷新/其他页相同的全局操作锁（`IsBusy`、进度条、各页按钮禁用），窗口自己的 `CancelCommand` 调用主壳取消令牌；关闭窗口时若仍在提交则先请求取消并等待后端复核/忙碌释放后再关闭。窗口 ViewModel 只依赖 `IWslcClient` 与主壳接口，不访问控件。
+- 完成后调用 `MainViewModel.RefreshAfterContainerCreationAsync`：刷新容器（按可信 ID 有限次只读查询，不重新提交创建）、镜像、网络、卷、统计快照、维护/端点/概览；按完整 ID 定位容器，清除搜索/退出多选、切到容器页、选中并滚动（`ContainerRevealRequested` 事件由 `ContainersView` 接住 `ScrollIntoView`），展示详情与主窗口 InfoBar 反馈。刷新失败只追加警告，不把创建成功改判失败；事件驱动刷新与主动刷新共享主壳互斥/协调器。
+- 镜像页布局改为两行工具栏并保留来源列（CLI/SDK）与详情来源/会话/完整摘要/可运行状态；容器页、镜像页、构建页工具栏采用换行/横向滚动避免三栏布局时裁切。环境变量敏感值仅存在窗口内存，默认遮罩；WinUI TextBox 可能以单独 `\r` 表示换行，所有多行输入均归一化 `\r\n`/`\r`。
+
+### 安装包与发布资源
+
+`dotnet publish` 仍会遗漏 WinUI XBF 与应用 PRI。v1.6.0 新增 `scripts/sync-winui-resources.sh`：从 Release 构建输出按相对路径同步**全部 `*.xbf`**（含 `ContainerCreateWindow.xbf` 与 `Views/*.xbf`，排除 `win-*` 下可能陈旧的副本）以及**合并后的 `wslcUI.pri`**（优先取 `win-x64/wslcUI.pri`，约 2.2 MB；构建根目录几十 KB 的项目级 PRI 会让自包含 exe 启动时报 `Cannot locate resource from 'ms-appx:///Microsoft.UI.Xaml/Themes/themeresources.xaml'`），并校验必需清单（`App.xbf` / `MainWindow.xbf` / `ContainerCreateWindow.xbf` / `wslcUI.pri`）。`scripts/build-installer.sh` 调用该共享脚本；`installer/wslcUI.iss` 的 `[Files]` 递归收集发布目录全部文件（排除 pdb/xml），无需维护硬编码 XBF 清单。已在临时自包含发布目录用 `WSLCUI_BACKEND=fake` 启动并通过 GUI 主流程验收。
+
+### 测试与隔离
+
+- 新增纯逻辑/后端/工作流测试覆盖：镜像来源与身份、同 ID 多标签、同引用不同来源/内容、短 ID 前缀冲突、单来源失败、SDK 镜像禁用/重拉、命令构建各选项/整体性/脱敏、校验各字段、Fake 状态化创建/运行/取消/失败/立即退出/端口/名称冲突、创建窗口 ViewModel 工作流（成功/部分成功/刷新失败/取消/取消后已创建/重复提交/镜像变化/异常不确定/忙碌释放/定位/CR 换行）。
+- Fake 隔离 GUI：`WSLCUI_BACKEND=fake` 让主数据走 `FakeWslcClient`；同时不启动真实 `wslc events` 流，并在 `ContainerActions` 禁用真实终端/附加/文件浏览入口；`WSLCUI_SETTINGS_PATH` 与 `WSLCUI_LOG_DIR` 可隔离设置与日志。`scripts/gui_acceptance_v160.py` 为本地 Fake GUI 验收脚本（不连接真实后端），截图位于 `docs/screenshots/v1.6.0/`。
+- 真实后端写入未获授权，兼容性矩阵见 `docs/CLI-COMPATIBILITY.md`；独立隔离验收脚本 `scripts/verify-container-isolation.ps1` 默认拒绝运行，必须显式确认隔离环境并指定已有测试镜像。
+
 SDK 对象模型(Microsoft.WSL.Containers):
 
 | 类型 | 职责 |
@@ -83,11 +122,13 @@ services.AddSingleton<IWslcClient, WslcSdkClient>();   // 或 FakeWslcClient
 
 | 项 | 状态 | 说明 |
 |----|------|------|
-| 镜像列举 | ✅ SDK + CLI 合并 | `Session.GetImages()`（SDK 自身命名空间）+ `wslc images`（CLI 命名空间），按镜像 ID 去重合并——两者互不可见，只取其一都会漏（详见 `WslcSdkClient.ListImagesAsync`） |
+| 镜像列举 | ✅ 来源分离（v1.6.0） | `Session.GetImages()`（SDK 自身命名空间）+ `wslc images --no-trunc --digests`（CLI 默认会话）；**不按短 ID 合并**，保留所有标签/来源/完整摘要；单来源失败保留另一来源并警告（`WslcSdkClient.ListImagesDetailedAsync` / `IImageSourceAwareClient`） |
+| 默认镜像拉取 | ✅ CLI 默认会话（v1.6.0 方案 A） | `wslc pull <image>`，流式输出/不确定进度/取消终止进程树；拉取结果可直接被 GUI 创建持久化容器使用；SDK 会话镜像保留查看/删除，不自动迁移 |
+| 持久化容器创建/运行 | ✅ CLI 实现 + Fake 工作流；真实写入待隔离验收 | `wslc create` / `wslc run -d` + 唯一 `--cidfile` 获取完整 ID，`ContainerCommandBuilder` 结构化 argv，`ContainerOptionsValidator` 校验；失败/取消后重新查询，不自动删除/不自动重试 |
 | 容器列举 | ✅ 已用 CLI 桥接 | 3.1.0 SDK 仍无 `Session.GetContainers()`，改走 `wslc list -a`（`WslcCli.cs`） |
 | 启停(按名) | ✅ 已用 CLI 桥接 | 3.1.0 有 `Session.OpenContainer` 但只能开 SDK 命名空间的容器，走 `wslc start/stop <name>` |
 | 删除容器 | ✅ 已用 CLI 桥接 | 走 `wslc rm <name>` |
-| 删除镜像 | ✅ 命名空间感知 | 2.9.9 起：reference 命中 `Session.GetImages()` 走 `Session.DeleteImage`，否则 `wslc image rm`（修复 SDK 镜像 UI 可见但删不掉的 bug） |
+| 删除镜像 | ✅ 来源感知（v1.6.0 加强） | GUI 传 `ImageInfo`：CLI 来源先严格复验 CLI 完整身份再 `wslc image rm`；SDK 来源只在 SDK 会话精确匹配后 `Session.DeleteImage`；旧 `string` 路由保留兼容并继续 fail-closed |
 | 容器日志 | ✅ 已用 CLI 桥接 | 走 `wslc logs <name>`（非 `-f` 跟随） |
 | 网络列举 | ✅ 已用 CLI 桥接 | 3.1.0 有 `Session.GetNetworks()` 但属 SDK 命名空间，UI 走 `wslc network ls`（`WslcCli.ParseNetworkList`，**中英双语表头** —— 3.0.4 起表头为中文） |
 | 网络创建/删除 | ✅ 已用 CLI 桥接 | 走 `wslc network create/remove <name>`（3.1.0 的 `CreateNetwork/DeleteNetwork` 同属 SDK 命名空间，不可用于 CLI 网络） |
@@ -136,8 +177,8 @@ GA 后仍可能有破坏性变更,升级时先比对
 |------|------|
 | `dotnet build wslcUI.sln -c Debug` | 0 错误 0 警告（含 tools 下的 ConPtyProbe / wslcUI.Verify） |
 | `dotnet build src/wslcUI/wslcUI.csproj -p:Platform=x64 -c Release` | 0 错误 0 警告 |
-| `dotnet test tests/wslcUI.Tests/wslcUI.Tests.csproj -p:Platform=x64 -c Debug` | 全部通过 |
-| `dotnet run --project tools/wslcUI.Verify -p:Platform=x64 -c Debug` | 13 PASS / 0 FAIL；V5~V7 在本机 ConPTY 系统故障下记 NA（非代码问题） |
+| `dotnet test tests/wslcUI.Tests/wslcUI.Tests.csproj -p:Platform=x64 -c Debug` | 全部通过（v1.6.0：**1029** 项；v1.5.1 基线 972 项） |
+| `dotnet run --project tools/wslcUI.Verify -p:Platform=x64 -c Debug -- --read-only` | 只读探针通过；写探针/需要授权的项记 NA；不得在用户资源上运行默认 Verify |
 
 - **单元测试**覆盖：CLI 表格与 JSON 解析器（`Services/TableParserTests.cs`，以真机
   `wslc` 输出原文为夹具）、错误码中文映射、用户设置持久化、卷→容器反转映射、
@@ -146,3 +187,5 @@ GA 后仍可能有破坏性变更,升级时先比对
   `ArgumentList` 参数整体性、ConPTY 创建/交互/跨块 UTF-8、SDK 取消清理链。
   它经 `InternalsVisibleTo` 直接调用仓库内真实代码路径，而非逻辑副本。
 - **环境前置检查**：`powershell -ExecutionPolicy Bypass -File scripts\verify-env.ps1`。
+- **隔离验收**：真实容器创建/生命周期需用户明确授权的隔离环境；运行 `scripts/verify-container-isolation.ps1 -TestImage <测试镜像> -ConfirmIsolatedEnvironment`（本仓库交付未执行）。真实验收前不得将“Fake GUI / 只读 Verify”写成真实后端通过。
+- **发布资源检查**：自包含 publish 后用 `bash scripts/sync-winui-resources.sh <build-root> <publish-dir>` 同步全部 XBF/PRI；`scripts/build-installer.sh` 已自动调用并校验必需清单。

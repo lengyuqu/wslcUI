@@ -49,7 +49,7 @@ namespace wslcUI.Services;
 ///   - CreateVolumeAsync    ← `wslc volume create &lt;name&gt;`
 ///   - RemoveVolumeAsync    ← `wslc volume remove &lt;name&gt;`
 /// </summary>
-public sealed class WslcSdkClient : IWslcClient, IDisposable
+public sealed class WslcSdkClient : IWslcClient, IImageSourceAwareClient, IDisposable
 {
     private readonly string _storagePath =
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -57,10 +57,8 @@ public sealed class WslcSdkClient : IWslcClient, IDisposable
 
     private Session? _session;
     private readonly SemaphoreSlim _gate = new(1, 1);
-    private readonly SemaphoreSlim _pullGate = new(1, 1);
     private readonly object _lifetimeLock = new();
     private bool _disposed;
-    private int _activePulls;
 
     public Task<bool> IsReadyAsync(CancellationToken ct = default)
     {
@@ -115,102 +113,102 @@ public sealed class WslcSdkClient : IWslcClient, IDisposable
     public Task<IReadOnlyList<ContainerInfo>> ListContainersAsync(CancellationToken ct = default) =>
         WslcCli.ListContainersAsync(ct);
 
-    public async Task<IReadOnlyList<UiImageInfo>> ListImagesAsync(CancellationToken ct = default)
+    public async Task<IReadOnlyList<UiImageInfo>> ListImagesAsync(CancellationToken ct = default) =>
+        (await ListImagesDetailedAsync(ct)).Images;
+
+    /// <summary>
+    /// 分别查询 SDK Session 与 CLI 默认会话，绝不按短 ID 合并。单个来源失败时
+    /// 保留另一来源的结果并返回来源警告；两个来源都失败才上抛错误。
+    /// </summary>
+    public async Task<ImageListResult> ListImagesDetailedAsync(CancellationToken ct = default)
     {
-        // Session.GetImages() sees only the Session's own storagePath (e.g. images
-        // pulled by the SDK). `wslc images` sees the CLI's WSL2 rootfs. Merge both
-        // so the UI shows the union, deduped by Id.
-        var session = await GetSessionAsync(ct);
-        var sdkImages = new List<UiImageInfo>();
-        foreach (var img in session.GetImages())
+        return await CollectImagesAsync(
+            GetSessionAsync,
+            session => session.GetImages(),
+            WslcCli.ListImagesAsync,
+            ToUiImages, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// 可测试的来源合并核心：两个命名空间独立查询、独立失败，永不按短 ID 去重。
+    /// </summary>
+    internal static async Task<ImageListResult> CollectImagesAsync<TSession>(
+        Func<CancellationToken, Task<TSession>> getSession,
+        Func<TSession, IReadOnlyList<Microsoft.WSL.Containers.ImageInfo>> getSdkImages,
+        Func<CancellationToken, Task<IReadOnlyList<UiImageInfo>>> getCliImages,
+        Func<IReadOnlyList<Microsoft.WSL.Containers.ImageInfo>, List<UiImageInfo>> convertSdk,
+        CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        var images = new List<UiImageInfo>();
+        var warnings = new List<ImageSourceWarning>();
+        Exception? sdkError = null;
+        Exception? cliError = null;
+
+        try
+        {
+            var session = await getSession(ct);
+            ct.ThrowIfCancellationRequested();
+            images.AddRange(convertSdk(getSdkImages(session)));
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception ex)
+        {
+            sdkError = ex;
+            warnings.Add(new ImageSourceWarning(ImageSourceKind.SdkSession, "wslcUI",
+                $"SDK 会话镜像查询失败：{ex.Message}"));
+        }
+
+        try
+        {
+            images.AddRange(await getCliImages(ct));
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception ex)
+        {
+            cliError = ex;
+            warnings.Add(new ImageSourceWarning(ImageSourceKind.CliDefaultSession, "default",
+                $"CLI 默认会话镜像查询失败：{ex.Message}"));
+        }
+
+        if (sdkError is not null && cliError is not null)
+            throw new InvalidOperationException(
+                $"两个镜像来源均不可用。SDK：{sdkError.Message}；CLI：{cliError.Message}", cliError);
+
+        return new ImageListResult { Images = images, Warnings = warnings };
+    }
+
+    private static List<UiImageInfo> ToUiImages(IReadOnlyList<Microsoft.WSL.Containers.ImageInfo> sdkImages)
+    {
+        var result = new List<UiImageInfo>();
+        foreach (var img in sdkImages)
         {
             var (repo, tag) = SplitName(img.Name);
             var hex = ToHex(img.Sha256);
-            sdkImages.Add(new UiImageInfo
+            result.Add(new UiImageInfo
             {
                 Id = hex,
                 Repository = repo,
                 Tag = tag,
                 Size = FormatBytes(img.Size),
-                // SDK 侧能拿到完整 sha256；CLI 侧只有短 IMAGE ID，Digest 留空。
                 Digest = string.IsNullOrEmpty(hex) ? "" : "sha256:" + hex,
+                SourceKind = ImageSourceKind.SdkSession,
+                Session = "wslcUI",
             });
         }
-
-        var cliImages = await WslcCli.ListImagesAsync(ct);
-
-        // SDK 给完整 64 位 sha256，CLI 只给 12 位短 ID —— 用短 ID 作键才能真正去重。
-        static string ImageKey(string id) => id.Length > 12 ? id[..12] : id;
-
-        var byId = new Dictionary<string, UiImageInfo>(StringComparer.OrdinalIgnoreCase);
-        foreach (var i in sdkImages) byId[ImageKey(i.Id)] = i;
-        foreach (var i in cliImages) byId.TryAdd(ImageKey(i.Id), i);
-        return byId.Values.ToList();
+        return result;
     }
 
-    public async Task PullImageAsync(
+    /// <summary>
+    /// v1.6.0 方案 A：普通用户的默认拉取统一走 CLI 默认会话，使拉取结果
+    /// 直接可被 GUI 的持久化容器创建流程使用。保留真实流式输出与取消时
+    /// 终止 CLI 进程树的能力（取消后仍需重新查询确认最终状态）。
+    /// </summary>
+    public Task PullImageAsync(
         string reference,
         IProgress<(string Status, long Current, long Total)>? progress = null,
-        CancellationToken ct = default)
-    {
-        // The WinRT wrapper calls the synchronous native WslcPullSessionImage.
-        // Canceling the projection does not establish that native work stopped.
-        // Serialize pulls and keep the session alive until the actual operation
-        // completes; cancellation is honored while waiting/before starting only.
-        await _pullGate.WaitAsync(ct);
-        Session? session = null;
-        var leased = false;
-        try
-        {
-            session = await GetSessionAsync(ct);
-            lock (_lifetimeLock)
-            {
-                ObjectDisposedException.ThrowIf(_disposed, this);
-                ct.ThrowIfCancellationRequested();
-                _activePulls++;
-                leased = true;
-            }
-
-            var pull = session.PullImageAsync(new PullImageOptions(reference));
-            if (progress is not null)
-            {
-                // Even if installing/dispatching progress fails, the native pull
-                // may already be running. Keep the lease and await it to completion.
-                try
-                {
-                    pull.Progress = (_, p) =>
-                    {
-                        try { progress.Report((p.Status.ToString(), (long)p.CurrentBytes, (long)p.TotalBytes)); }
-                        catch { /* Progress observers must not interrupt the SDK callback. */ }
-                    };
-                }
-                catch (Exception ex)
-                {
-                    System.Diagnostics.Debug.WriteLine($"[wslcUI] pull progress unavailable: {ex.Message}");
-                }
-            }
-            await pull;
-        }
-        finally
-        {
-            Session? terminate = null;
-            if (leased)
-            {
-                lock (_lifetimeLock)
-                {
-                    _activePulls--;
-                    if (_disposed && _activePulls == 0)
-                    {
-                        terminate = _session;
-                        _session = null;
-                    }
-                }
-            }
-            if (terminate is not null)
-                try { terminate.Terminate(); } catch { /* best effort */ }
-            _pullGate.Release();
-        }
-    }
+        CancellationToken ct = default) =>
+        WslcCli.PullImageAsync(reference, progress, ct);
 
     public async Task<string> RunAndCaptureAsync(string image, string[] command, CancellationToken ct = default)
     {
@@ -279,6 +277,47 @@ public sealed class WslcSdkClient : IWslcClient, IDisposable
             session => session.GetImages().Select(i => i.Name).ToList(),
             WslcCli.ListImageReferencesStrictAsync,
             (session, name) => session.DeleteImage(name), WslcCli.DeleteImageAsync, ct);
+
+    /// <summary>
+    /// 来源感知的镜像删除。CLI 来源只操作默认会话；SDK 来源只在 SDK Session 内
+    /// 精确匹配完整 ID/摘要/引用后删除，绝不跨命名空间回退。
+    /// </summary>
+    public async Task DeleteImageAsync(UiImageInfo image, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(image);
+        if (image.SourceKind == ImageSourceKind.Unknown)
+        {
+            await DeleteImageAsync(image.Reference, ct);
+            return;
+        }
+        ct.ThrowIfCancellationRequested();
+        if (image.SourceKind == ImageSourceKind.CliDefaultSession)
+        {
+            await WslcCli.VerifyCliImageIdentityAsync(image, ct);
+            ct.ThrowIfCancellationRequested();
+            await WslcCli.DeleteImageAsync(image.Reference, ct);
+            return;
+        }
+        if (image.SourceKind != ImageSourceKind.SdkSession)
+            throw new InvalidOperationException("镜像来源未知，已拒绝删除。");
+
+        var session = await GetSessionAsync(ct);
+        ct.ThrowIfCancellationRequested();
+        var matches = ToUiImages(session.GetImages())
+            .Where(candidate => image.Identity.MatchesStrict(candidate)).ToList();
+        if (matches.Count != 1)
+            throw new InvalidOperationException("SDK 会话中找不到与所选身份一致的唯一镜像，已拒绝删除。");
+        ct.ThrowIfCancellationRequested();
+        var actualName = matches[0].Reference;
+        try
+        {
+            session.DeleteImage(actualName);
+        }
+        catch (Exception ex) when (ex is System.Runtime.InteropServices.COMException or InvalidOperationException)
+        {
+            throw new InvalidOperationException($"删除会话镜像失败: {ex.Message}", ex);
+        }
+    }
 
     // Delegates exercise the same routing path without starting either backend.
     internal static async Task DeleteImageAsync<TSession>(
@@ -499,11 +538,51 @@ public sealed class WslcSdkClient : IWslcClient, IDisposable
             WslcCli.ListImageReferencesStrictAsync,
             (name, token) => WslcCli.PushImageAsync(name, allTags, quiet, progress, token), ct);
 
+    public async Task PushImageAsync(
+        UiImageInfo image, bool allTags = false, bool quiet = false,
+        IProgress<string>? progress = null, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(image);
+        if (image.SourceKind == ImageSourceKind.Unknown)
+        {
+            await PushImageAsync(image.Reference, allTags, quiet, progress, ct);
+            return;
+        }
+        if (image.SourceKind != ImageSourceKind.CliDefaultSession)
+            throw new InvalidOperationException("SDK 会话镜像不能直接推送到 CLI 默认会话；请先在默认会话重新拉取。");
+        await WslcCli.VerifyCliImageIdentityAsync(image, ct);
+        ct.ThrowIfCancellationRequested();
+        await WslcCli.PushImageAsync(image.Reference, allTags, quiet, progress, ct);
+    }
+
     public Task TagImageAsync(string source, string target, CancellationToken ct = default) =>
         ExecuteCliImageOperationAsync(source, false, GetSessionAsync,
             session => session.GetImages().Select(i => i.Name).ToList(),
             WslcCli.ListImageReferencesStrictAsync,
             (name, token) => WslcCli.TagImageAsync(name, target, token), ct);
+
+    public async Task TagImageAsync(UiImageInfo source, string target, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        if (source.SourceKind == ImageSourceKind.Unknown)
+        {
+            await TagImageAsync(source.Reference, target, ct);
+            return;
+        }
+        if (source.SourceKind != ImageSourceKind.CliDefaultSession)
+            throw new InvalidOperationException("SDK 会话镜像不能直接在 CLI 默认会话打标签；请先在默认会话重新拉取。");
+        await WslcCli.VerifyCliImageIdentityAsync(source, ct);
+        ct.ThrowIfCancellationRequested();
+        await WslcCli.TagImageAsync(source.Reference, target, ct);
+    }
+
+    public Task<ContainerCreateResult> CreateContainerAsync(
+        ContainerCreateOptions options, CancellationToken ct = default) =>
+        WslcCli.CreateContainerAsync(options, ct);
+
+    public Task<ContainerCreateResult> RunContainerAsync(
+        ContainerCreateOptions options, IProgress<string>? progress = null, CancellationToken ct = default) =>
+        WslcCli.RunContainerAsync(options, progress, ct);
 
     internal static async Task ExecuteCliImageOperationAsync<TSession>(
         string reference, bool allTags, Func<CancellationToken, Task<TSession>> getSession,
@@ -571,11 +650,8 @@ public sealed class WslcSdkClient : IWslcClient, IDisposable
         {
             if (_disposed) return;
             _disposed = true;
-            if (_activePulls == 0)
-            {
-                terminate = _session;
-                _session = null;
-            }
+            terminate = _session;
+            _session = null;
         }
         if (terminate is not null)
             try { terminate.Terminate(); } catch { /* best effort */ }

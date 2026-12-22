@@ -36,7 +36,14 @@ public sealed partial class ContainersView : UserControl
         // 多选模式是 VM 状态，ListView.SelectionMode 必须跟着它走 ——
         // 等到下一次 SelectionChanged 再切会吞掉用户的第一次勾选。
         ViewModel.PropertyChanged += OnViewModelPropertyChanged;
+        ViewModel.ContainerRevealRequested += OnContainerRevealRequested;
         SyncSelectionMode();
+    }
+
+    private void OnContainerRevealRequested(object? sender, ContainerInfo target)
+    {
+        if (ViewModel.IsSelectMode) return;
+        QueueScrollToContainer(target);
     }
 
     private void OnViewModelPropertyChanged(object? sender, PropertyChangedEventArgs e)
@@ -185,6 +192,12 @@ public sealed partial class ContainersView : UserControl
     {
         if (ViewModel.ToggleSelectModeCommand.CanExecute(null))
             ViewModel.ToggleSelectModeCommand.Execute(null);
+    }
+
+    private void OpenCreate_Click(object sender, RoutedEventArgs e)
+    {
+        if (ViewModel.IsBusy) return;
+        ContainerCreateWindow.Show(ViewModel);
     }
 
     private void SelectAllVisible_Click(object sender, RoutedEventArgs e)

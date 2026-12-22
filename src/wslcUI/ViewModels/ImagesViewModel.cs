@@ -68,6 +68,9 @@ public sealed partial class ImagesViewModel : FilteredListViewModel<ImageInfo>
     [ObservableProperty] public partial bool CanAct { get; set; }
     [ObservableProperty] public partial bool CanPush { get; set; }
     [ObservableProperty] public partial bool CanTag { get; set; }
+    [ObservableProperty] public partial bool CanRunSelected { get; set; }
+    [ObservableProperty] public partial string SelectedRunReason { get; set; } = "请先选择镜像。";
+    [ObservableProperty] public partial bool CanPullToDefaultSession { get; set; }
     private bool _isWorking;
     public bool IsWorking
     {
@@ -124,18 +127,22 @@ public sealed partial class ImagesViewModel : FilteredListViewModel<ImageInfo>
         item.Repository.Contains(query, StringComparison.OrdinalIgnoreCase)
         || item.Tag.Contains(query, StringComparison.OrdinalIgnoreCase)
         || item.Size.Contains(query, StringComparison.OrdinalIgnoreCase)
-        || item.Reference.Contains(query, StringComparison.OrdinalIgnoreCase);
+        || item.Reference.Contains(query, StringComparison.OrdinalIgnoreCase)
+        || item.SourceLabel.Contains(query, StringComparison.OrdinalIgnoreCase)
+        || item.Session.Contains(query, StringComparison.OrdinalIgnoreCase)
+        || item.Id.Contains(query, StringComparison.OrdinalIgnoreCase);
 
     protected override string SortKeyOf(ImageInfo item, string column) => column switch
     {
         "Tag" => item.Tag,
         "Size" => item.Size,
+        "Source" => item.SourceLabel,
         _ => item.Repository,
     };
 
     protected override bool IsNumericColumn(string column) => column == "Size";
 
-    protected override string BusinessKeyOf(ImageInfo item) => item.Reference;
+    protected override string BusinessKeyOf(ImageInfo item) => item.BusinessKey;
 
     // ---- 可用状态 ----
 
@@ -150,8 +157,12 @@ public sealed partial class ImagesViewModel : FilteredListViewModel<ImageInfo>
         var idle = !_globalBusy && !_res.IsBusy && !IsWorking && _cts is null;
         CanPull = idle && !string.IsNullOrWhiteSpace(PullReference);
         CanAct = idle && SelectedItem is not null;
-        CanPush = idle && SelectedItem is not null;
-        CanTag = idle && SelectedItem is not null && !string.IsNullOrWhiteSpace(TagTarget);
+        CanPush = idle && SelectedItem is not null && SelectedItem.CanPushOrTag;
+        CanTag = idle && SelectedItem is not null && SelectedItem.CanPushOrTag &&
+                 !string.IsNullOrWhiteSpace(TagTarget);
+        CanRunSelected = idle && SelectedItem is not null && SelectedItem.IsRunnable;
+        SelectedRunReason = SelectedItem?.RunUnavailableReason ?? "请先选择镜像。";
+        CanPullToDefaultSession = idle && SelectedItem?.NeedsDefaultPull == true;
         CanBatchDelete = idle && SelectedReferences.Count > 0;
     }
 
@@ -171,6 +182,8 @@ public sealed partial class ImagesViewModel : FilteredListViewModel<ImageInfo>
     /// </summary>
     public void SetSelection(IEnumerable<string> references)
     {
+        // 真实镜像的键是 ImageInfo.BusinessKey（来源+会话+ID+摘要+引用）；
+        // 旧测试对象的 SourceKind=Unknown，BusinessKey 退化为 Reference，保持兼容。
         SelectedReferences = new HashSet<string>(references, StringComparer.Ordinal);
         RecomputeCanStates();
     }
@@ -184,8 +197,8 @@ public sealed partial class ImagesViewModel : FilteredListViewModel<ImageInfo>
     {
         var targets = SelectedReferences.ToList();
         if (targets.Count == 0) return;
-        var snapshots = targets.Select(reference => _res.Images
-            .FirstOrDefault(image => string.Equals(image.Reference, reference, StringComparison.Ordinal)))
+        var snapshots = targets.Select(key => _res.Images
+            .FirstOrDefault(image => string.Equals(image.BusinessKey, key, StringComparison.Ordinal)))
             .Select(image => image is null ? null : ImageTarget.Capture(image)).ToArray();
 
         if (!TryBeginOp(out var ct)) return;
@@ -235,7 +248,7 @@ public sealed partial class ImagesViewModel : FilteredListViewModel<ImageInfo>
                     try
                     {
                         backendStarted = true;
-                        await _client.DeleteImageAsync(reference, ct);
+                        await DeleteImageCoreAsync(target.Original, ct);
                         ok++;
                     }
                     catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
@@ -416,18 +429,32 @@ public sealed partial class ImagesViewModel : FilteredListViewModel<ImageInfo>
         }
     }
 
-    private sealed record ImageTarget(ImageInfo Original, string Reference, string Id)
+    private sealed record ImageTarget(
+        ImageInfo Original, string Reference, string Id, string BusinessKey, ImageSourceKind SourceKind)
     {
-        public static ImageTarget Capture(ImageInfo image) => new(image, image.Reference, image.Id);
+        public static ImageTarget Capture(ImageInfo image) =>
+            new(image, image.Reference, image.Id, image.BusinessKey, image.SourceKind);
 
-        public bool Matches(ImageInfo? image) => image is not null &&
-            string.Equals(image.Reference, Reference, StringComparison.Ordinal) &&
-            string.Equals(image.Id, Id, StringComparison.OrdinalIgnoreCase) &&
-            (!string.IsNullOrWhiteSpace(Id) || ReferenceEquals(Original, image));
+        public bool Matches(ImageInfo? image)
+        {
+            if (image is null) return false;
+            if (SourceKind != ImageSourceKind.Unknown)
+                return string.Equals(image.BusinessKey, BusinessKey, StringComparison.Ordinal) &&
+                       Original.Identity.Matches(image);
+            return string.Equals(image.Reference, Reference, StringComparison.Ordinal) &&
+                   string.Equals(image.Id, Id, StringComparison.OrdinalIgnoreCase) &&
+                   (!string.IsNullOrWhiteSpace(Id) || ReferenceEquals(Original, image));
+        }
     }
 
     private bool ImageExists(ImageTarget target)
     {
+        if (target.SourceKind != ImageSourceKind.Unknown)
+        {
+            var sameIdentity = _res.Images.Where(image =>
+                string.Equals(image.BusinessKey, target.BusinessKey, StringComparison.Ordinal)).Take(2).ToArray();
+            return sameIdentity.Length == 1 && target.Matches(sameIdentity[0]);
+        }
         // Backend routing may match references without regard to case. Treat
         // visible case variants as ambiguous too, but retain exact identity.
         var matches = _res.Images.Where(image =>
@@ -436,6 +463,22 @@ public sealed partial class ImagesViewModel : FilteredListViewModel<ImageInfo>
     }
 
     private bool IsCurrentImage(ImageTarget target) => target.Matches(SelectedItem) && ImageExists(target);
+
+    private Task DeleteImageCoreAsync(ImageInfo target, CancellationToken ct) =>
+        target.SourceKind == ImageSourceKind.Unknown
+            ? _client.DeleteImageAsync(target.Reference, ct)
+            : _client.DeleteImageAsync(target, ct);
+
+    private Task TagImageCoreAsync(ImageInfo source, string target, CancellationToken ct) =>
+        source.SourceKind == ImageSourceKind.Unknown
+            ? _client.TagImageAsync(source.Reference, target, ct)
+            : _client.TagImageAsync(source, target, ct);
+
+    private Task PushImageCoreAsync(
+        ImageInfo source, bool allTags, bool quiet, IProgress<string>? progress, CancellationToken ct) =>
+        source.SourceKind == ImageSourceKind.Unknown
+            ? _client.PushImageAsync(source.Reference, allTags, quiet, progress, ct)
+            : _client.PushImageAsync(source, allTags, quiet, progress, ct);
 
     // ---- 命令：进 ----
 
@@ -460,7 +503,9 @@ public sealed partial class ImagesViewModel : FilteredListViewModel<ImageInfo>
             progress = new LatestProgress<(string Status, long Current, long Total)>(p =>
             {
                 if (acceptingProgress && ReferenceEquals(_cts, operation) && !ct.IsCancellationRequested)
-                    StatusRequested?.Invoke(this, $"拉取 {p.Status} ({p.Current}/{p.Total})");
+                        StatusRequested?.Invoke(this, p.Total > 0
+                            ? $"拉取 {p.Status} ({p.Current}/{p.Total})"
+                            : $"拉取 {p.Status}");
             }, _observerErrorLogger);
             ct.ThrowIfCancellationRequested();
             backendStarted = true;
@@ -542,6 +587,26 @@ public sealed partial class ImagesViewModel : FilteredListViewModel<ImageInfo>
         if (!backendStarted) progressErrors.ThrowIfAny();
     }
 
+    /// <summary>
+    /// SDK 独有镜像的显式“在默认会话重新拉取”入口。需要重新下载并占用磁盘，
+    /// 必须由用户确认后触发；不会自动执行，也不会把 SDK 镜像当作默认会话镜像。
+    /// </summary>
+    [RelayCommand]
+    private async Task PullToDefaultSessionAsync()
+    {
+        if (SelectedItem is null || IsWorking || _globalBusy || _res.IsBusy) return;
+        var target = ImageTarget.Capture(SelectedItem);
+        if (!target.Original.NeedsDefaultPull) return;
+        if (_dialogs is not null && !await _dialogs.ConfirmAsync(
+                "在默认会话重新拉取",
+                $"镜像「{target.Reference}」仅存在于 SDK 会话。重新拉取会从镜像仓库重新下载，" +
+                "并可能占用额外磁盘空间；不会修改 SDK 会话中的原镜像。确定继续？"))
+            return;
+        if (!IsCurrentImage(target) || !target.Original.NeedsDefaultPull) return;
+        PullReference = target.Reference;
+        await PullAsync();
+    }
+
     [RelayCommand]
     private async Task DeleteImageAsync()
     {
@@ -571,7 +636,7 @@ public sealed partial class ImagesViewModel : FilteredListViewModel<ImageInfo>
                 return;
             }
             backendStarted = true;
-            await _client.DeleteImageAsync(reference, ct);
+            await DeleteImageCoreAsync(target.Original, ct);
             completionErrors.Try(() => SelectedItem = null);
             var completedAction = $"镜像 {reference} 已删除";
             refreshContext = completedAction;
@@ -688,6 +753,12 @@ public sealed partial class ImagesViewModel : FilteredListViewModel<ImageInfo>
         if (SelectedItem is null) return;
         var target = ImageTarget.Capture(SelectedItem);
         var reference = target.Reference;
+        if (!target.Original.CanPushOrTag)
+        {
+            NotifyRequested?.Invoke(this,
+                (target.Original.PushUnavailableReason, Microsoft.UI.Xaml.Controls.InfoBarSeverity.Warning));
+            return;
+        }
         if (string.IsNullOrWhiteSpace(reference))
         {
             NotifyRequested?.Invoke(this,
@@ -737,7 +808,7 @@ public sealed partial class ImagesViewModel : FilteredListViewModel<ImageInfo>
                 NotifyRequested?.Invoke(this, ("选择的镜像已变化，请重新确认。", Microsoft.UI.Xaml.Controls.InfoBarSeverity.Warning));
                 return;
             }
-            await _client.PushImageAsync(reference, allTags: false, quiet: false, progress, ct);
+            await PushImageCoreAsync(target.Original, allTags: false, quiet: false, progress, ct);
             completionErrors.Try(() => progress.Complete());
             outcome = ct.IsCancellationRequested
                 ? $"已推送 {reference}（取消未生效）"
@@ -782,6 +853,12 @@ public sealed partial class ImagesViewModel : FilteredListViewModel<ImageInfo>
                  Microsoft.UI.Xaml.Controls.InfoBarSeverity.Informational));
             return;
         }
+        if (!source.Original.CanPushOrTag)
+        {
+            NotifyRequested?.Invoke(this,
+                (source.Original.PushUnavailableReason, Microsoft.UI.Xaml.Controls.InfoBarSeverity.Warning));
+            return;
+        }
 
         if (!TryBeginOp(out var ct)) return;
         var completionErrors = new DeferredObserverError();
@@ -794,10 +871,15 @@ public sealed partial class ImagesViewModel : FilteredListViewModel<ImageInfo>
             {
                 NotifyRequested?.Invoke(this, ("选择的镜像已变化，请重新确认。", Microsoft.UI.Xaml.Controls.InfoBarSeverity.Warning));
             }
+            else if (!source.Original.CanPushOrTag)
+            {
+                NotifyRequested?.Invoke(this,
+                    (source.Original.PushUnavailableReason, Microsoft.UI.Xaml.Controls.InfoBarSeverity.Warning));
+            }
             else
             {
                 backendStarted = true;
-                await _client.TagImageAsync(reference, target, ct);
+                await TagImageCoreAsync(source.Original, target, ct);
                 refreshContext = $"已打标签 {target}";
                 completionErrors.Publish(this, StatusRequested, refreshContext);
                 completionErrors.Publish(this, Succeeded);

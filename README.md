@@ -1,8 +1,6 @@
 # wslcUI
 
-Windows 原生 UI 的 **WSL 容器 (wslc)** 管理工具。以 `Microsoft.WSL.Containers`
-C# SDK 为主驱动 wslc,SDK 无投影的能力(容器列举/启停/删除/日志/inspect、网络与卷
-整套 CRUD、stats、镜像构建、交互式终端)统一桥接 `wslc` CLI —— 见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+Windows 原生 UI 的 **WSL 容器 (wslc)** 管理工具。v1.6.0 起**镜像来源显式分离**：SDK Session 镜像继续可见、可删除，但普通用户的默认拉取与**持久化容器创建/运行**统一走 `wslc` CLI 默认会话（方案 A），解决 SDK 与 CLI 命名空间互相不可见导致“拉取的镜像不能直接运行”的问题。容器列举/生命周期、网络/卷 CRUD、stats、镜像构建、交互式终端继续桥接 `wslc` CLI；SDK 保留镜像查询与一次性 `RunAndCaptureAsync` —— 详见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) 与 [docs/CLI-COMPATIBILITY.md](docs/CLI-COMPATIBILITY.md)。
 
 ## 定位
 
@@ -23,12 +21,11 @@ C# SDK 为主驱动 wslc,SDK 无投影的能力(容器列举/启停/删除/日�
 **边界说明（不吹）**：wslcUI 提供的是 **Docker Desktop Dashboard 那一层的等价物**，
 不是 Docker Desktop 的对等替代 —— 后者还打包了 Compose 多容器编排、单节点 Kubernetes、
 Extensions 市场、Scout 漏洞扫描与镜像仓库集成，这些 wslc 侧没有，GUI 也变不出来。
-wslcUI 的差异化在于**走 SDK + CLI 双通道**（对 SDK/CLI 命名空间分裂有针对性处理）、
+wslcUI 的差异化在于**走 SDK + CLI 双通道**（对 SDK/CLI 命名空间分裂有针对性处理；v1.6.0 增加**来源标识、镜像多标签保留、完整 ID/摘要身份**与**独立创建容器窗口**，支持端口/网络、卷与目录挂载、环境变量/标签、资源限制、重启策略、参数校验、实时命令预览与脱敏）、
 **真 TTY 终端**（ConPTY + XTerm.NET cell 渲染，非日志尾巴）、**容器内文件浏览**、
 **实时 CPU / 内存曲线**、**挂载关联双向视图**、**端点面板**、**容器事件实时流**
 （带过滤 / 暂停显示，事件驱动自动刷新列表）、以及**占用统计 + 一键清理**。
-卷 / 网络创建支持**标签**（`wslc -l`），镜像支持**多选批量删除**；推送 / 构建可请求取消，
-SDK 拉取开始后可能无法中断，会保持忙碌并等待实际结果；
+卷 / 网络创建支持**标签**（`wslc -l`），镜像支持**多选批量删除**；拉取 / 推送 / 构建可请求取消（默认拉取走 CLI 时会尽力终止进程树，SDK 会话拉取能力不再作为普通用户默认入口），
 应用自身带**系统日志**（`%LOCALAPPDATA%\wslcUI\logs`，按天分文件、自动清理），排障有据可查。
 
 ### 对标社区同行的取舍（2026-10-02 核实）
@@ -46,7 +43,7 @@ wslc 3.0.x GA 公告点名的社区项目里有两个同构 GUI 客户端。逐�
 | 活动流过滤 / 暂停显示 + 事件驱动自动刷新 | ✅ | 交互对齐 wslstack 事件面板 |
 | 批量操作（Select 模式） | ✅ | 容器 + **镜像批量删除** |
 | 卷 / 网络创建标签（`wslc -l`） | ✅ | 每行 `KEY=VALUE`，带校验 |
-| 拉取 / 推送 / 构建任务取消 | ⚠️ | CLI 推送/构建尝试结束进程树；SDK 拉取开始后可能无法中断 |
+| 拉取 / 推送 / 构建任务取消 | ✅/⚠️ | 默认 CLI 拉取、推送、构建尝试结束进程树；SDK 会话内旧拉取路径不再作为默认入口 |
 | 镜像出向（push / tag / save / load / import） | ✅ | 竞品亦具备 |
 | 容器仓库登录 | ✅ | `--password-stdin`，不落盘 |
 | `container export` / `kill`、`network connect`/`disconnect` | ✅ | — |
@@ -90,11 +87,9 @@ dotnet publish src/wslcUI/wslcUI.csproj -p:Platform=x64 -c Release -r win-x64 \
   --self-contained true -p:WindowsAppSDKSelfContained=true -o bin/publish/win-x64
 ```
 
-⚠️ `dotnet publish` 对 WinUI 3 有已知遗漏：**不产出** `App.xbf` / `MainWindow.xbf` /
-`TerminalWindow.xbf` / `ContainerFilesWindow.xbf` / `wslcUI.pri`，需从
-`src/wslcUI/bin/x64/Release/net10.0-windows10.0.26100.0/win-x64/` 补齐后才能运行；
-且自包含部署下**不能**调用 Windows App SDK bootstrapper（详见 [AGENTS.md](AGENTS.md) 第 3 节——
-两者都会导致启动即崩）。
+⚠️ `dotnet publish` 对 WinUI 3 有已知遗漏：**不产出** `*.xbf` 与 `wslcUI.pri`，需从 Release 构建输出补齐后才能运行。
+v1.6.0 使用 `bash scripts/sync-winui-resources.sh <build-root> <publish-dir>` 自动同步**全部 XBF**（含 `Views/*.xbf` 与 `ContainerCreateWindow.xbf`）和**合并后的 `wslcUI.pri`**（取自 `win-x64/wslcUI.pri`，约 2.2 MB；构建根目录同名的几十 KB 项目级 PRI 会导致 `themeresources.xaml` 找不到），并校验必需资源清单；`scripts/build-installer.sh` 已调用该脚本，未来新增独立窗口不再漏资源。
+且自包含部署下**不能**调用 Windows App SDK bootstrapper（详见 [AGENTS.md](AGENTS.md) 第 3 节——两者都会导致启动即崩）。
 
 自己构建安装包（需要 [Inno Setup 7](https://jrsoftware.org/isinfo.php)，`scoop install inno-setup`）：
 
@@ -122,19 +117,17 @@ bash scripts/build-installer.sh     # 产物：bin/installer/wslcUI-<版本>-set
 用 Visual Studio 打开 `wslcUI.sln`，目标平台选 `x64`，`F5` 启动。
 
 - 默认接入真实 wslc(`WslcSdkClient`)。
-- 没有 WSL 也想跑界面：在 `App.xaml.cs` 把
-  `AddSingleton<IWslcClient, WslcSdkClient>()` 换成 `FakeWslcClient`，
-  可使用假数据开发 XAML / ViewModel。**这不是完全隔离模式**：活动事件流仍直接调用真实
-  `wslc events`，终端等独立入口也可能使用真实后端；主题设置和日志仍写入用户目录。
-  需要完全隔离的验收环境时，应另行禁用这些入口并隔离设置和日志。
+- 没有 WSL 也想跑界面：设置环境变量 `WSLCUI_BACKEND=fake` 启动即可使用内存 Fake 后端（`FakeWslcClient` 现为实例状态化，支持创建/运行/状态变化/名称与端口冲突/立即退出/失败/延迟取消与 SDK 独有镜像）；Fake 模式不启动真实 `wslc events` 流，并在 `ContainerActions` 禁用真实终端/附加/文件浏览入口。
+- 完全隔离的 GUI 验收还可设置 `WSLCUI_SETTINGS_PATH` 与 `WSLCUI_LOG_DIR` 指向临时目录。Fake 验收钩子 `WSLCUI_FAKE_FAIL_NEXT_CREATE=1`、`WSLCUI_FAKE_CREATE_DELAY_MS`、`WSLCUI_FAKE_CREATE_SURVIVES_CANCEL=1`、`WSLCUI_FAKE_EMPTY=1` 仅影响内存 Fake，不连接真实后端。
 
 ### 身份与统计限制
 
-容器操作、日志和挂载查询优先使用捕获并复核的容器 ID，避免同名重建时误用旧选择；
+容器操作、日志和挂载查询优先使用捕获并复核的完整容器 ID（`list -a --no-trunc`），避免同名重建时误用旧选择；
 统计行必须与当前容器列表中的名称和 ID 唯一匹配才会显示或计入汇总。后端未提供可靠 ID、
 出现歧义或列表尚未刷新时，相关统计和采样会保守隐藏，而不是按名称猜测。
 短 ID 是前缀匹配，不能排除不同时刻的前缀碰撞；名称型网络操作也无法消除后端同名替换竞态。
-真实后端对各容器命令的短 ID 兼容性应在隔离测试资源上验证。
+镜像业务身份包含来源、会话、Repository、Tag、完整 ID/摘要，不再按短 ID 合并；CLI 与 SDK 同名同标签不视为同一内容。
+真实后端对各容器命令的短 ID/完整 ID 兼容性应在隔离测试资源上验证（见 [docs/CLI-COMPATIBILITY.md](docs/CLI-COMPATIBILITY.md)）。
 
 ## 已知缺口
 
@@ -146,8 +139,10 @@ bash scripts/build-installer.sh     # 产物：bin/installer/wslcUI-<版本>-set
   **互不可见**（SDK 建的容器 CLI 看不到，CLI 的容器 `OpenContainer` 也打不开）—— 本 UI 的容器、网络和卷管理针对 CLI 命名空间，
   相应 SDK 投影不能用于这些 CLI 资源；SDK 仍无 `Session.GetContainers()` 全量列举、无 stats / logs / build 投影。
   因此 CLI 桥继续保留，SDK 原生化**不是**待办（见 AGENTS.md 第 6 节「命名空间隔离」）。
-  其余 SDK 覆盖的操作（镜像拉取 / 运行）继续走 SDK；**镜像列举是 SDK 与 CLI 两个命名空间的合并去重**——二者互不可见，只取其一都会漏。
-  删除、打标签及推送前会检查两侧未合并的引用，无法确认或存在歧义时拒绝操作；严格解析遇到未知格式或不可识别镜像行也会拒绝。检查与实际操作之间仍有竞态，不能替代端到端的来源和 ID 绑定。
+  **v1.6.0 方案 A**：普通用户默认拉取（`wslc pull`）与持久化容器创建/运行（`wslc create` / `wslc run -d`）统一走 CLI 默认会话；SDK 保留镜像查看/删除与一次性 `RunAndCaptureAsync`。**镜像列举不再按短 ID 合并**：`ListImagesDetailedAsync` 分别返回 CLI 与 SDK 来源镜像，保留同 ID 多标签；单个来源查询失败时保留另一来源并显示来源警告，两个来源都失败才报错。
+  GUI 删除/推送/打标签使用 `ImageInfo` 来源感知重载：CLI 来源严格复验完整身份后操作 CLI，SDK 来源只在 SDK 会话精确匹配后删除，SDK 独有镜像禁用运行/推送/打标签并提供显式确认的“在默认会话重新拉取”。检查与实际操作之间仍有引用级竞态（CLI `create` 按镜像引用解析）；详细限制与真实验收状态见 [docs/CLI-COMPATIBILITY.md](docs/CLI-COMPATIBILITY.md)。
+- **v1.6.0 容器创建窗口**：容器页“创建容器”/空态“创建第一个容器”、镜像页“运行”、镜像详情“运行此镜像”、构建页“运行此镜像”均可打开独立 `ContainerCreateWindow`。支持基本配置、端口与网络（多映射、TCP/UDP、本机绑定、随机端口语法）、命名卷与目录挂载（原生 FolderPicker）、环境变量（Key/Value 表 + 批量粘贴、敏感值遮罩/显式显示/预览脱敏）、标签、CPU/内存/共享内存/GPU、重启策略、停止超时、自动删除（默认关）、拉取策略、DNS、tmpfs、健康检查；实时字段校验、命令预览（PowerShell 引用展示）、取消与失败重试；创建后刷新资源并按可信 ID 自动定位容器。高级参数的真实后端兼容性待隔离验收。
+- **发布资源**：`scripts/sync-winui-resources.sh` 自动同步全部 XBF + `wslcUI.pri`；`scripts/build-installer.sh` 与自包含发布检查共用该脚本。
 - 资源监控（`wslc stats` + `WslcCli.ParseStats`，表格解析）已实现，列表为单次快照、「刷新统计」按钮独立触发。wslc 3.1.0 仍不接受 docker 的 `--no-stream` 标志——默认就是一次性快照。
   ⚠️ **必须带 `-a`**（2026-10-02 实测修正）：`wslc stats` **不带参数时只返回一个容器**，统计页此前因此永远只显示 1 行 —— 存量 bug，已改为 `stats -a`（返回全部容器，含已停止的，其值为真实的 0）。
 - **统计页实时曲线（2026-10-02 新增）**：wslc 的 stats 不流式，所以「开始采样」按钮每 3 秒轮询一次 `wslc stats -a --format json` 并自己攒历史（每容器最多 60 点）。详情面板按选中容器画 **CPU / 内存两条独立曲线**（刻意不叠在一张图里 —— 各自按本批最大值缩放，叠起来会诱使人跨曲线比高度）。曲线逻辑是纯函数 `Services/SparklineGeometry.cs`（不依赖任何 UI 类型，可单测）。离开统计页自动停采样。
@@ -214,9 +209,11 @@ dotnet build wslcUI.sln -c Debug
 # 2) 单元测试
 dotnet test tests/wslcUI.Tests/wslcUI.Tests.csproj -p:Platform=x64 -c Debug
 
-# 3) 真机验证（直调仓库内真实代码路径；V5~V7 在 ConPTY 系统故障下记 NA）
-dotnet run --project tools/wslcUI.Verify -p:Platform=x64 -c Debug
+# 3) 只读真机验证（不修改容器/镜像；写探针需授权的隔离环境）
+dotnet run --project tools/wslcUI.Verify -p:Platform=x64 -c Debug -- --read-only
 ```
+
+v1.6.0 基线：单测 **1029** 项（v1.5.1 为 972 项）；Fake GUI 验收脚本见 `scripts/gui_acceptance_v160.py`，截图见 `docs/screenshots/v1.6.0/`。真实容器创建/持久化未在用户环境执行，待隔离环境验收；独立验收脚本为 `scripts/verify-container-isolation.ps1`（需显式确认隔离环境与测试镜像，默认拒绝运行）。
 
 环境前置自检：`powershell -ExecutionPolicy Bypass -File scripts\verify-env.ps1`。
 质量门与覆盖范围详见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) 第 7 节。
@@ -230,14 +227,21 @@ wslcUI/
 ├── AGENTS.md                     # 给接手 agent 的速查/防坑指引
 ├── Directory.Build.props         # dotnet CLI 构建 WinUI 3 所需的 AppxMSBuildToolsPath 修正
 ├── docs/
-│   ├── ARCHITECTURE.md           # 分层、SDK 缺口与桥接策略、质量门
+│   ├── ARCHITECTURE.md           # 分层、镜像来源/创建架构决策、SDK 缺口与桥接策略、质量门
+│   ├── CLI-COMPATIBILITY.md      # v1.6.0 CLI 选项/目标 ID 兼容性矩阵与真实验收状态
 │   ├── TERMINAL-RENDER-DECISION.md
 │   └── ui-design/                # 设计方案与可交互原型
-├── scripts/verify-env.ps1        # 环境前置检查
+├── scripts/
+│   ├── verify-env.ps1            # 环境前置检查
+│   ├── sync-winui-resources.sh   # 自动同步全部 XBF + PRI（发布/安装包共用）
+│   ├── build-installer.sh        # 自包含发布 → 同步资源 → Inno Setup
+│   ├── gui_acceptance_v160.py    # Fake 隔离 GUI 验收（需 pywinauto/Pillow）
+│   └── verify-container-isolation.ps1 # 隔离环境真实后端验收（默认拒绝，交付未执行）
 ├── src/wslcUI/
 │   ├── wslcUI.csproj
 │   ├── App.xaml(.cs)             # DI 容器 + 启动
 │   ├── MainWindow.xaml(.cs)      # 主窗口外壳：Mica + WinUI TitleBar + NavigationView（侧栏 + 内容 + 详情面板三档宽度 + 日志抽屉 + 状态栏；10 page：概览/容器/镜像/网络/卷/统计/构建/维护/端点/活动）
+│   ├── ContainerCreateWindow.xaml(.cs) # 独立创建容器窗口（5 配置页 + 命令预览 + 提交/取消/自动定位）
 │   ├── Views/                    # 10 个页面 + 详情面板各自成 UserControl（x:Bind，壳只剩外壳）
 │   │   ├── DashboardView.xaml(.cs)   # 概览（默认首屏：计数卡 + 引擎健康 + 性能表）
 │   │   ├── ContainersView / ImagesView / NetworksView / VolumesView / StatsView
@@ -247,13 +251,17 @@ wslcUI/
 │   ├── ContainerFilesWindow.xaml(.cs) # 容器内文件浏览窗口（浏览/上传/下载/删除）
 │   ├── Program.cs                # WinUI 3 入口（Windows App SDK 2.4 bootstrap）
 │   ├── app.manifest
-│   ├── Models/                   # ContainerInfo (+Ports/CreatedAt/stats/StatusKind/Mounts) / ContainerMount / ContainerFileEntry / ImageInfo (+Digest/Reference) / NetworkInfo / VolumeInfo / StatInfo / EndpointInfo / ContainerEvent / SystemInfo
+│   ├── Models/                   # ContainerInfo / ContainerCreateOptions / ContainerCreateResult / ContainerPortMapping / ContainerVolumeMapping / ContainerEnvironmentVariable / ImageInfo (+SourceKind/Session/完整Id/Digest/Identity) / ImageSourceKind / ImageListResult / 其它既有模型
 │   ├── Converters/
 │   ├── Services/
 │   │   ├── IWslcClient.cs        # 后端抽象（适配器接口）
 │   │   ├── IResourceAccess.cs    # 资源集合只读访问 + 局部刷新（页面级子 VM 的依赖入口）
-│   │   ├── WslcSdkClient.cs      # 真实后端：SDK 覆盖的操作 + 转发 WslcCli
+│   │   ├── WslcSdkClient.cs      # 真实后端：来源分离镜像查询/删除 + SDK 一次性执行 + 转发 WslcCli
 │   │   ├── WslcCli.cs            # CLI 桥接 + 表格/JSON 解析器 + 错误码中文映射
+│   │   ├── WslcCli.ContainerRun.cs # CLI 默认拉取 + create/run -d + cidfile/结果核对
+│   │   ├── ImageIdentity.cs      # 镜像来源/会话/内容身份与严格匹配
+│   │   ├── ContainerCommandBuilder.cs / ContainerCommandPreview.cs # 结构化 argv + 脱敏 PowerShell 预览
+│   │   ├── ContainerOptionsValidator.cs # 纯逻辑字段校验
 │   │   ├── EventStreamService.cs  # `wslc events` 长驻流（异步逐行读 + 优雅停止）
 │   │   ├── EventLineParser.cs    # 事件行 → ContainerEvent（纯函数，含纳秒时间戳与全序 SortKey）
 │   │   ├── EndpointParser.cs     # 端口列 → 端点行（纯函数）
@@ -262,7 +270,7 @@ wslcUI/
 │   │   ├── ConPty.cs             # Windows Pseudoconsole P/Invoke（真 TTY，零依赖）+ 健康预检
 │   │   ├── UserSettings.cs       # 主题持久化（%LOCALAPPDATA%\wslcUI\settings.json）
 │   │   ├── VtStripper.cs         # R1 转义剥离（已退位，保留作回退种子）
-│   │   └── FakeWslcClient.cs     # 离线开发用
+│   │   └── FakeWslcClient.cs     # 状态化内存 Fake（含创建/运行/冲突/取消/立即退出/来源镜像）
 │   ├── Terminal/
 │   │   ├── TerminalView.cs       # XTerm.NET cell 渲染层（行级 TextBlock + 同属性 run 合并）
 │   │   └── TerminalInputMapper.cs # 键盘 → 终端输入序列（纯函数，可单测）
@@ -270,6 +278,7 @@ wslcUI/
 │       ├── MainViewModel.cs        # 壳：容器 + 导航 + 面板 + 概览 + 批量（IResourceAccess 实现）
 │       ├── FilteredListViewModel.cs # 列表页基类：搜索/排序/差量同步/选中按业务键保持
 │       ├── ImagesViewModel.cs      # 镜像列表 + pull/delete/login/logout/tag/push
+│       ├── ContainerCreateViewModel.cs # 创建窗口表单/校验/预览/提交/取消/定位
 │       ├── NetworksViewModel.cs    # 网络列表 + 创建/删除
 │       ├── VolumesViewModel.cs     # 卷列表 + 反向挂载映射
 │       ├── StatsViewModel.cs       # 统计快照表格

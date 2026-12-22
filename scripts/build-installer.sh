@@ -6,8 +6,11 @@
 #
 # 产物：bin/installer/wslcUI-<版本>-setup.exe
 #
-# 为什么需要「补 5 个文件」：dotnet publish 不会输出 WinUI 的 XBF 与应用 .pri，
-# 它们只出现在 build 输出目录里。少了这几个文件，安装后 exe 启动即找不到 XAML 资源。
+# 为什么需要「补 XBF / PRI」：dotnet publish 不会输出 WinUI 的 XBF 与应用 .pri，
+# 它们只出现在 build 输出目录里。少了这些文件，安装后 exe 启动即找不到 XAML 资源。
+# v1.6.0 起按构建结果自动发现并同步全部 *.xbf（含 Views/ 与 ContainerCreateWindow.xbf）
+# 以及 win-x64 下合并后的 wslcUI.pri（约 2 MB，不是构建根目录的小型项目 PRI），
+# 未来新增窗口无需再手工维护文件名清单。
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -15,8 +18,8 @@ cd "$ROOT"
 
 TFM="net10.0-windows10.0.26100.0"
 PUBLISH="bin/publish/inno"
-BUILD_OUT="src/wslcUI/bin/x64/Release/$TFM/win-x64"
-XAML_FILES=(App.xbf MainWindow.xbf TerminalWindow.xbf ContainerFilesWindow.xbf wslcUI.pri)
+BUILD_ROOT="src/wslcUI/bin/x64/Release/$TFM"
+BUILD_OUT="$BUILD_ROOT/win-x64"
 
 # 宿主会话偶尔会丢这些变量 → dotnet restore 报 NU1301 / InstallerBase NRE
 export LOCALAPPDATA="${LOCALAPPDATA:-$USERPROFILE/AppData/Local}"
@@ -41,14 +44,8 @@ dotnet publish src/wslcUI/wslcUI.csproj \
   --self-contained true -p:WindowsAppSDKSelfContained=true \
   -o "$PUBLISH" >/dev/null
 
-echo "==> 补 WinUI 的 XBF / PRI"
-for f in "${XAML_FILES[@]}"; do
-  if [ ! -f "$BUILD_OUT/$f" ]; then
-    echo "错误：$BUILD_OUT/$f 不存在（先跑一次 Release 构建？）" >&2
-    exit 1
-  fi
-  cp "$BUILD_OUT/$f" "$PUBLISH/"
-done
+echo "==> 同步 WinUI 的 XBF / PRI（按构建输出自动发现）"
+bash scripts/sync-winui-resources.sh "$BUILD_ROOT" "$PUBLISH"
 
 echo "==> 编译安装包"
 # 不传 /DPublishDir：iss 里的默认值已经指向 bin/publish/inno。

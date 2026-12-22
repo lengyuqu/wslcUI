@@ -13,6 +13,8 @@ public partial class App : Application
     public static ServiceProvider Services { get; private set; } = null!;
     public static DispatcherQueue DispatcherQueue { get; private set; } = null!;
     public static Window? MainWindow { get; private set; }
+    /// <summary>设置 WSLCUI_BACKEND=fake 时用于隔离 GUI 验收：主数据全部走内存 Fake，且不启动真实事件/终端入口。</summary>
+    public static bool UseFakeBackend { get; private set; }
 
     public App()
     {
@@ -42,7 +44,12 @@ public partial class App : Application
         var services = new ServiceCollection();
 
         // Real backend: drives wslc via the Microsoft.WSL.Containers SDK.
-        services.AddSingleton<IWslcClient, WslcSdkClient>();
+        UseFakeBackend = string.Equals(
+            Environment.GetEnvironmentVariable("WSLCUI_BACKEND"), "fake", StringComparison.OrdinalIgnoreCase);
+        if (UseFakeBackend)
+            services.AddSingleton<IWslcClient, FakeWslcClient>();
+        else
+            services.AddSingleton<IWslcClient, WslcSdkClient>();
         //
         // To run the UI without WSL installed (pure XAML/VM development), swap the
         // line above for the fake implementation:

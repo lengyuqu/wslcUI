@@ -1,0 +1,502 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<Window
+    x:Class="wslcUI.ContainerCreateWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:models="using:wslcUI.Models"
+    xmlns:conv="using:wslcUI.Converters"
+    xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+    xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+    mc:Ignorable="d"
+    Title="创建容器 — wslcUI">
+
+    <Grid x:Name="Root" Background="{ThemeResource ApplicationPageBackgroundThemeBrush}">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <!-- 标题区 -->
+        <Grid Grid.Row="0" Padding="20,14,16,8" ColumnSpacing="12">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <StackPanel Spacing="2">
+                <TextBlock Text="创建容器" FontSize="21" FontWeight="SemiBold" />
+                <TextBlock Text="选择镜像并配置参数；普通镜像拉取与持久化容器统一使用 wslc CLI 默认会话，可被 wslc list -a 管理。"
+                           FontSize="12" TextWrapping="Wrap"
+                           Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+            </StackPanel>
+            <Button Grid.Column="1" Content="关闭" Click="Close_Click" VerticalAlignment="Top" />
+        </Grid>
+
+        <!-- 镜像与名称始终可见 -->
+        <Border Grid.Row="1" Margin="20,0,20,8" Padding="14,10" CornerRadius="8"
+                Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
+            <StackPanel Spacing="8">
+                <Grid ColumnSpacing="10">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="82" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <TextBlock Grid.Column="0" Text="镜像" VerticalAlignment="Center" />
+                    <AutoSuggestBox x:Name="ImageSearchBox" Grid.Column="1" VerticalAlignment="Center"
+                                    ItemsSource="{x:Bind ViewModel.FilteredImages, Mode=OneWay}"
+                                    Text="{x:Bind ViewModel.ImageSearchText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                    TextMemberPath="Reference"
+                                    PlaceholderText="搜索并选择镜像，或直接输入完整引用（如 nginx:latest）"
+                                    SuggestionChosen="ImageSearch_SuggestionChosen"
+                                    QuerySubmitted="ImageSearch_QuerySubmitted" />
+                    <Button Grid.Column="2" Content="刷新资源" Command="{x:Bind ViewModel.RefreshResourcesCommand}" />
+                </Grid>
+                <TextBlock Text="{x:Bind ViewModel.ImageHint, Mode=OneWay}" FontSize="12" TextWrapping="Wrap"
+                           Margin="92,0,0,0" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                <TextBlock Text="{x:Bind ViewModel.ImageError, Mode=OneWay}" FontSize="12" TextWrapping="Wrap"
+                           Margin="92,0,0,0" Foreground="{ThemeResource SystemFillColorCriticalBrush}"
+                           Visibility="{x:Bind conv:BoolConverters.TextToVisibility(ViewModel.ImageError), Mode=OneWay}" />
+                <Grid ColumnSpacing="10">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="82" />
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <TextBlock Grid.Column="0" Text="容器名称" VerticalAlignment="Center" />
+                    <TextBox Grid.Column="1" PlaceholderText="留空由引擎自动命名，或填写唯一名称"
+                             Text="{x:Bind ViewModel.ContainerName, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                    <Button Grid.Column="2" Content="自动生成" Command="{x:Bind ViewModel.GenerateContainerNameCommand}" />
+                </Grid>
+                <TextBlock Text="{x:Bind ViewModel.NameError, Mode=OneWay}" FontSize="12" TextWrapping="Wrap"
+                           Margin="92,0,0,0" Foreground="{ThemeResource SystemFillColorCriticalBrush}"
+                           Visibility="{x:Bind conv:BoolConverters.TextToVisibility(ViewModel.NameError), Mode=OneWay}" />
+            </StackPanel>
+        </Border>
+
+        <!-- 配置分页 -->
+        <TabView Grid.Row="2" x:Name="ConfigTabs" IsAddTabButtonVisible="False"
+                 TabWidthMode="Equal" SelectedIndex="0" Margin="12,0,12,0">
+            <TabViewItem Header="基本配置" IsClosable="False">
+                <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                    <StackPanel Padding="16,14" Spacing="12">
+                        <TextBlock Text="默认保留镜像原有启动命令；未填写的可选参数不会传给 wslc。" FontSize="12"
+                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                        <Grid ColumnSpacing="12" RowSpacing="10">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="128" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto" /><RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" /><RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" /><RowDefinition Height="Auto" />
+                            </Grid.RowDefinitions>
+                            <TextBlock Grid.Row="0" Grid.Column="0" Text="主机名" VerticalAlignment="Center" />
+                            <TextBox Grid.Row="0" Grid.Column="1" PlaceholderText="可选，例如 web-host"
+                                     Text="{x:Bind ViewModel.Hostname, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                            <TextBlock Grid.Row="1" Grid.Column="0" Text="工作目录" VerticalAlignment="Center" />
+                            <TextBox Grid.Row="1" Grid.Column="1" PlaceholderText="可选，容器内 Linux 绝对路径，例如 /app"
+                                     Text="{x:Bind ViewModel.WorkingDirectory, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                            <TextBlock Grid.Row="2" Grid.Column="0" Text="运行用户" VerticalAlignment="Center" />
+                            <TextBox Grid.Row="2" Grid.Column="1" PlaceholderText="可选，例如 1000:1000 或 appuser"
+                                     Text="{x:Bind ViewModel.User, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                            <TextBlock Grid.Row="3" Grid.Column="0" Text="启动命令" VerticalAlignment="Center" />
+                            <TextBox Grid.Row="3" Grid.Column="1" PlaceholderText="可选；单个可执行文件/命令，不会自动套 /bin/sh -c"
+                                     Text="{x:Bind ViewModel.Command, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                            <TextBlock Grid.Row="4" Grid.Column="0" Text="命令参数" VerticalAlignment="Top" Margin="0,6,0,0" />
+                            <TextBox Grid.Row="4" Grid.Column="1" AcceptsReturn="True" TextWrapping="Wrap"
+                                     Height="86" ScrollViewer.VerticalScrollBarVisibility="Auto"
+                                     PlaceholderText="每行一个参数（逐项传递，不做空格拆分；保留空格、引号、中文与特殊字符）"
+                                     Text="{x:Bind ViewModel.CommandArgumentsText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                            <TextBlock Grid.Row="5" Grid.Column="0" Text="Entrypoint" VerticalAlignment="Center" />
+                            <TextBox Grid.Row="5" Grid.Column="1" PlaceholderText="可选，覆盖镜像 ENTRYPOINT"
+                                     Text="{x:Bind ViewModel.Entrypoint, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                        </Grid>
+                        <TextBlock Text="{x:Bind ViewModel.BasicError, Mode=OneWay}" FontSize="12" TextWrapping="Wrap"
+                                   Foreground="{ThemeResource SystemFillColorCriticalBrush}"
+                                   Visibility="{x:Bind conv:BoolConverters.TextToVisibility(ViewModel.BasicError), Mode=OneWay}" />
+                        <Border Padding="10,8" CornerRadius="6" Background="{ThemeResource LogPaneBg}"
+                                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
+                            <TextBlock FontSize="12" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                       Text="持久化说明：默认不启用自动删除；关闭 wslcUI 不会停止已创建的容器。仅存在于 SDK 会话的镜像不能在此直接运行，请回到镜像页选择“在默认会话重新拉取”。" />
+                        </Border>
+                    </StackPanel>
+                </ScrollViewer>
+            </TabViewItem>
+
+            <TabViewItem Header="端口与网络" IsClosable="False">
+                <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto">
+                    <StackPanel Padding="16,14" Spacing="12" MinWidth="760">
+                        <Grid ColumnSpacing="12" RowSpacing="10">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="128" /><ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="128" /><ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto" /><RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" /><RowDefinition Height="Auto" />
+                            </Grid.RowDefinitions>
+                            <TextBlock Grid.Row="0" Grid.Column="0" Text="所属网络" VerticalAlignment="Center" />
+                            <ComboBox Grid.Row="0" Grid.Column="1" HorizontalAlignment="Stretch"
+                                      ItemsSource="{x:Bind ViewModel.NetworkOptions, Mode=OneWay}"
+                                      SelectedItem="{x:Bind ViewModel.SelectedNetwork, Mode=TwoWay}"
+                                      PlaceholderText="引擎默认网络" />
+                            <TextBlock Grid.Row="0" Grid.Column="2" Text="静态 IPv4" VerticalAlignment="Center" />
+                            <TextBox Grid.Row="0" Grid.Column="3" PlaceholderText="可选，例如 172.18.0.10"
+                                     Text="{x:Bind ViewModel.StaticIPv4, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                            <TextBlock Grid.Row="1" Grid.Column="0" Text="网络别名" VerticalAlignment="Top" Margin="0,6,0,0" />
+                            <TextBox Grid.Row="1" Grid.Column="1" AcceptsReturn="True" Height="64" TextWrapping="Wrap"
+                                     PlaceholderText="每行一个别名（可选）"
+                                     Text="{x:Bind ViewModel.NetworkAliasesText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                            <CheckBox Grid.Row="1" Grid.Column="2" Grid.ColumnSpan="2" Content="自动发布镜像暴露的全部端口 (-P)"
+                                      IsChecked="{x:Bind ViewModel.PublishAllExposedPorts, Mode=TwoWay}" VerticalAlignment="Top" />
+                        </Grid>
+
+                        <TextBlock Text="端口映射" FontWeight="SemiBold" Margin="0,4,0,0" />
+                        <TextBlock FontSize="12" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                   Text="默认绑定 127.0.0.1（仅本机访问）；绑定 0.0.0.0 会监听所有网卡，可能允许其他设备访问。宿主机端口留空表示随机分配（需后端支持）；端口范围 1～65535，TCP 与 UDP 同号不视为冲突。" />
+                        <Grid ColumnSpacing="6" Margin="0,4,0,0">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="150" /><ColumnDefinition Width="100" />
+                                <ColumnDefinition Width="100" /><ColumnDefinition Width="90" />
+                                <ColumnDefinition Width="70" />
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0" Text="宿主机地址" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            <TextBlock Grid.Column="1" Text="宿主机端口" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            <TextBlock Grid.Column="2" Text="容器端口" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            <TextBlock Grid.Column="3" Text="协议" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                        </Grid>
+                        <ItemsControl ItemsSource="{x:Bind ViewModel.PortMappings, Mode=OneWay}">
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate x:DataType="models:ContainerPortMapping">
+                                    <Grid ColumnSpacing="6" Margin="0,0,0,6">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="150" /><ColumnDefinition Width="100" />
+                                            <ColumnDefinition Width="100" /><ColumnDefinition Width="90" />
+                                            <ColumnDefinition Width="70" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBox Grid.Column="0" PlaceholderText="127.0.0.1" Text="{x:Bind HostAddress, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                                        <TextBox Grid.Column="1" PlaceholderText="随机" Text="{x:Bind HostPort, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                                        <TextBox Grid.Column="2" PlaceholderText="80" Text="{x:Bind ContainerPort, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                                        <ComboBox Grid.Column="3" HorizontalAlignment="Stretch"
+                                                  ItemsSource="{x:Bind ProtocolOptions}"
+                                                  SelectedItem="{x:Bind Protocol, Mode=TwoWay}" />
+                                        <Button Grid.Column="4" Content="删除" Click="RemovePort_Click" />
+                                    </Grid>
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+                        <Button Content="+ 添加端口映射" Command="{x:Bind ViewModel.AddPortCommand}" />
+                        <TextBlock Text="{x:Bind ViewModel.PortError, Mode=OneWay}" FontSize="12" TextWrapping="Wrap"
+                                   Foreground="{ThemeResource SystemFillColorCriticalBrush}"
+                                   Visibility="{x:Bind conv:BoolConverters.TextToVisibility(ViewModel.PortError), Mode=OneWay}" />
+                        <TextBlock Text="{x:Bind ViewModel.NetworkError, Mode=OneWay}" FontSize="12" TextWrapping="Wrap"
+                                   Foreground="{ThemeResource SystemFillColorCriticalBrush}"
+                                   Visibility="{x:Bind conv:BoolConverters.TextToVisibility(ViewModel.NetworkError), Mode=OneWay}" />
+                    </StackPanel>
+                </ScrollViewer>
+            </TabViewItem>
+
+            <TabViewItem Header="存储挂载" IsClosable="False">
+                <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto">
+                    <StackPanel Padding="16,14" Spacing="12" MinWidth="760">
+                        <TextBlock FontSize="12" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                   Text="支持已有命名卷与 Windows 本地目录；容器目标路径必须是以 / 开头的 Linux 绝对路径。本窗口不会创建、修改或删除卷与本地目录，也不会自动转换 Windows 路径格式。" />
+                        <StackPanel Orientation="Horizontal" Spacing="8">
+                            <ComboBox Width="220" ItemsSource="{x:Bind ViewModel.VolumeOptions, Mode=OneWay}"
+                                      SelectedItem="{x:Bind ViewModel.SelectedVolumeToAdd, Mode=TwoWay}"
+                                      PlaceholderText="选择已有命名卷" />
+                            <Button Content="添加命名卷挂载" Command="{x:Bind ViewModel.AddNamedVolumeMountCommand}" />
+                            <Button Content="添加目录挂载…" Command="{x:Bind ViewModel.AddDirectoryMountCommand}" />
+                        </StackPanel>
+                        <Grid ColumnSpacing="6">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="76" /><ColumnDefinition Width="1.3*" />
+                                <ColumnDefinition Width="1*" /><ColumnDefinition Width="76" />
+                                <ColumnDefinition Width="70" />
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0" Text="类型" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            <TextBlock Grid.Column="1" Text="来源（卷名 / Windows 目录）" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            <TextBlock Grid.Column="2" Text="容器内路径" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            <TextBlock Grid.Column="3" Text="权限" FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                        </Grid>
+                        <ItemsControl ItemsSource="{x:Bind ViewModel.VolumeMappings, Mode=OneWay}">
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate x:DataType="models:ContainerVolumeMapping">
+                                    <Grid ColumnSpacing="6" Margin="0,0,0,6">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="76" /><ColumnDefinition Width="1.3*" />
+                                            <ColumnDefinition Width="1*" /><ColumnDefinition Width="76" />
+                                            <ColumnDefinition Width="70" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Grid.Column="0" Text="{x:Bind KindLabel, Mode=OneWay}" VerticalAlignment="Center" FontSize="12.5" />
+                                        <TextBox Grid.Column="1" PlaceholderText="卷名或 D:\projects\web" Text="{x:Bind Source, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                                        <TextBox Grid.Column="2" PlaceholderText="/app" Text="{x:Bind Target, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                                        <CheckBox Grid.Column="3" Content="只读" IsChecked="{x:Bind ReadOnly, Mode=TwoWay}" MinWidth="0" />
+                                        <Button Grid.Column="4" Content="删除" Click="RemoveVolumeMount_Click" />
+                                    </Grid>
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+                        <TextBlock Text="暂无挂载。可从上方选择已有命名卷，或使用原生目录选择器添加本地目录挂载。"
+                                   FontSize="12" Foreground="{ThemeResource TextFillColorTertiaryBrush}"
+                                   Visibility="{x:Bind conv:BoolConverters.IsZeroToVisibility(ViewModel.VolumeMappings.Count), Mode=OneWay}" />
+                        <TextBlock Text="{x:Bind ViewModel.MountError, Mode=OneWay}" FontSize="12" TextWrapping="Wrap"
+                                   Foreground="{ThemeResource SystemFillColorCriticalBrush}"
+                                   Visibility="{x:Bind conv:BoolConverters.TextToVisibility(ViewModel.MountError), Mode=OneWay}" />
+                    </StackPanel>
+                </ScrollViewer>
+            </TabViewItem>
+
+            <TabViewItem Header="环境变量" IsClosable="False">
+                <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                    <StackPanel Padding="16,14" Spacing="12">
+                        <TextBlock FontSize="12" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                   Text="默认不持久化环境变量值，不写入设置/日志；敏感值在预览中脱敏，需显式点击“显示”查看。通过 CLI 参数传递的变量可能出现在进程命令行中，必要时请使用环境变量文件。" />
+                        <ItemsControl ItemsSource="{x:Bind ViewModel.EnvironmentVariables, Mode=OneWay}">
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate x:DataType="models:ContainerEnvironmentVariable">
+                                    <Grid ColumnSpacing="6" Margin="0,0,0,6">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="180" /><ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" /><ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="Auto" /><ColumnDefinition Width="70" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBox Grid.Column="0" PlaceholderText="KEY" Text="{x:Bind Key, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                                        <Grid Grid.Column="1">
+                                            <TextBox Text="{x:Bind Value, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                                     PlaceholderText="值（支持空值与等号）"
+                                                     Visibility="{x:Bind conv:BoolConverters.InvertToVisibility(IsMasked), Mode=OneWay}" />
+                                            <TextBox Text="{x:Bind MaskedValue, Mode=OneWay}" IsReadOnly="True"
+                                                     Visibility="{x:Bind conv:BoolConverters.ToVisibility(IsMasked), Mode=OneWay}" />
+                                        </Grid>
+                                        <ToggleButton Grid.Column="2" Content="{x:Bind RevealLabel, Mode=OneWay}"
+                                                      Command="{x:Bind ToggleRevealCommand}"
+                                                      Visibility="{x:Bind conv:BoolConverters.ToVisibility(IsSensitive), Mode=OneWay}" />
+                                        <CheckBox Grid.Column="3" Content="敏感" IsChecked="{x:Bind IsSensitive, Mode=TwoWay}" MinWidth="0" />
+                                        <Button Grid.Column="5" Content="删除" Click="RemoveEnvironmentVariable_Click" />
+                                    </Grid>
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+                        <Button Content="+ 添加环境变量" Command="{x:Bind ViewModel.AddEnvironmentVariableCommand}" />
+
+                        <TextBlock Text="批量粘贴（每行 KEY=VALUE，按第一个等号拆分，保留值中的等号与有效空格；# 开头为注释）"
+                                   FontSize="12" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                        <TextBox AcceptsReturn="True" Height="78" TextWrapping="Wrap" FontFamily="Consolas"
+                                 PlaceholderText="例如：&#x0a;APP_MODE=production&#x0a;TOKEN=abc=def"
+                                 Text="{x:Bind ViewModel.EnvBatchText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                        <StackPanel Orientation="Horizontal" Spacing="8">
+                            <Button Content="解析并添加" Command="{x:Bind ViewModel.ParseEnvironmentBatchCommand}" />
+                            <TextBlock Text="{x:Bind ViewModel.EnvBatchError, Mode=OneWay}" VerticalAlignment="Center"
+                                       FontSize="12" Foreground="{ThemeResource SystemFillColorCriticalBrush}" />
+                        </StackPanel>
+
+                        <Grid ColumnSpacing="8">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="128" /><ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0" Text="环境变量文件" VerticalAlignment="Center" />
+                            <TextBox Grid.Column="1" PlaceholderText="可选，宿主机上的 env 文件路径"
+                                     Text="{x:Bind ViewModel.EnvironmentFile, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                            <Button Grid.Column="2" Content="浏览…" Click="PickEnvironmentFile_Click" />
+                        </Grid>
+                        <TextBlock Text="{x:Bind ViewModel.EnvError, Mode=OneWay}" FontSize="12" TextWrapping="Wrap"
+                                   Foreground="{ThemeResource SystemFillColorCriticalBrush}"
+                                   Visibility="{x:Bind conv:BoolConverters.TextToVisibility(ViewModel.EnvError), Mode=OneWay}" />
+
+                        <TextBlock Text="容器标签（每行 KEY=VALUE，复用 LabelParser 校验规则）" FontSize="12"
+                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                        <TextBox AcceptsReturn="True" Height="72" TextWrapping="Wrap" FontFamily="Consolas"
+                                 PlaceholderText="例如：com.example.role=web"
+                                 Text="{x:Bind ViewModel.LabelsText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                        <TextBlock Text="{x:Bind ViewModel.LabelsError, Mode=OneWay}" FontSize="12" TextWrapping="Wrap"
+                                   Foreground="{ThemeResource SystemFillColorCriticalBrush}"
+                                   Visibility="{x:Bind conv:BoolConverters.TextToVisibility(ViewModel.LabelsError), Mode=OneWay}" />
+                    </StackPanel>
+                </ScrollViewer>
+            </TabViewItem>
+
+            <TabViewItem Header="高级配置" IsClosable="False">
+                <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                    <StackPanel Padding="16,14" Spacing="12">
+                        <TextBlock FontSize="12" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                   Text="未填写的选项不会传递给 wslc。自动删除默认关闭；不会默认启用高权限、额外 capabilities 或 GPU。部分高级能力（GPU/健康检查/重启策略具体取值）真实后端兼容性待隔离环境验证。" />
+                        <Grid ColumnSpacing="12" RowSpacing="10">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="128" /><ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="128" /><ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto" /><RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" /><RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" /><RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" /><RowDefinition Height="Auto" />
+                            </Grid.RowDefinitions>
+                            <TextBlock Grid.Row="0" Grid.Column="0" Text="CPU 核数" VerticalAlignment="Center" />
+                            <TextBox Grid.Row="0" Grid.Column="1" PlaceholderText="例如 0.5、1、2.5（留空=不限制）"
+                                     Text="{x:Bind ViewModel.CpuLimit, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                            <TextBlock Grid.Row="0" Grid.Column="2" Text="GPU 设备" VerticalAlignment="Center" />
+                            <TextBox Grid.Row="0" Grid.Column="3" PlaceholderText="留空=不使用；all=全部 GPU（需后端支持）"
+                                     Text="{x:Bind ViewModel.GpuDevices, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+
+                            <TextBlock Grid.Row="1" Grid.Column="0" Text="内存限制" VerticalAlignment="Center" />
+                            <Grid Grid.Row="1" Grid.Column="1" ColumnSpacing="6">
+                                <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="76" /></Grid.ColumnDefinitions>
+                                <TextBox Grid.Column="0" PlaceholderText="数值，如 512；留空=默认"
+                                         Text="{x:Bind ViewModel.MemoryAmount, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                                <ComboBox Grid.Column="1" HorizontalAlignment="Stretch" ItemsSource="{x:Bind ViewModel.MemoryUnits}"
+                                          SelectedItem="{x:Bind ViewModel.MemoryUnit, Mode=TwoWay}" />
+                            </Grid>
+                            <TextBlock Grid.Row="1" Grid.Column="2" Text="共享内存" VerticalAlignment="Center" />
+                            <Grid Grid.Row="1" Grid.Column="3" ColumnSpacing="6">
+                                <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="76" /></Grid.ColumnDefinitions>
+                                <TextBox Grid.Column="0" PlaceholderText="数值，如 64；留空=默认"
+                                         Text="{x:Bind ViewModel.ShmAmount, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                                <ComboBox Grid.Column="1" HorizontalAlignment="Stretch" ItemsSource="{x:Bind ViewModel.ShmUnits}"
+                                          SelectedItem="{x:Bind ViewModel.ShmUnit, Mode=TwoWay}" />
+                            </Grid>
+
+                            <TextBlock Grid.Row="2" Grid.Column="0" Text="重启策略" VerticalAlignment="Center" />
+                            <ComboBox Grid.Row="2" Grid.Column="1" HorizontalAlignment="Stretch"
+                                      ItemsSource="{x:Bind ViewModel.RestartPolicyOptions}"
+                                      SelectedItem="{x:Bind ViewModel.RestartPolicy, Mode=TwoWay}" />
+                            <TextBlock Grid.Row="2" Grid.Column="2" Text="失败重试次数" VerticalAlignment="Center" />
+                            <TextBox Grid.Row="2" Grid.Column="3" PlaceholderText="仅 on-failure 可用，例如 3"
+                                     Text="{x:Bind ViewModel.RestartMaxRetries, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+
+                            <TextBlock Grid.Row="3" Grid.Column="0" Text="停止超时（秒）" VerticalAlignment="Center" />
+                            <TextBox Grid.Row="3" Grid.Column="1" PlaceholderText="可选；-1 表示无超时"
+                                     Text="{x:Bind ViewModel.StopTimeout, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                            <TextBlock Grid.Row="3" Grid.Column="2" Text="拉取策略" VerticalAlignment="Center" />
+                            <ComboBox Grid.Row="3" Grid.Column="3" HorizontalAlignment="Stretch"
+                                      ItemsSource="{x:Bind ViewModel.PullPolicyOptions}"
+                                      SelectedItem="{x:Bind ViewModel.PullPolicy, Mode=TwoWay}" />
+
+                            <CheckBox Grid.Row="4" Grid.Column="0" Grid.ColumnSpan="2" Content="容器退出后自动删除（--rm，默认关闭）"
+                                      IsChecked="{x:Bind ViewModel.AutoRemove, Mode=TwoWay}" />
+                            <CheckBox Grid.Row="4" Grid.Column="2" Grid.ColumnSpan="2" Content="禁用镜像自带健康检查（--no-healthcheck）"
+                                      IsChecked="{x:Bind ViewModel.DisableHealthCheck, Mode=TwoWay}" />
+
+                            <TextBlock Grid.Row="5" Grid.Column="0" Text="DNS 服务器" VerticalAlignment="Top" Margin="0,6,0,0" />
+                            <TextBox Grid.Row="5" Grid.Column="1" AcceptsReturn="True" Height="58" TextWrapping="Wrap"
+                                     PlaceholderText="每行一个 IP 地址（可选）"
+                                     Text="{x:Bind ViewModel.DnsText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                            <TextBlock Grid.Row="5" Grid.Column="2" Text="tmpfs 挂载" VerticalAlignment="Top" Margin="0,6,0,0" />
+                            <TextBox Grid.Row="5" Grid.Column="3" AcceptsReturn="True" Height="58" TextWrapping="Wrap"
+                                     PlaceholderText="每行一个容器内绝对路径（可选）"
+                                     Text="{x:Bind ViewModel.TmpfsText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                        </Grid>
+
+                        <TextBlock Text="健康检查" FontWeight="SemiBold" Margin="0,4,0,0" />
+                        <Grid ColumnSpacing="12" RowSpacing="10">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="128" /><ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="128" /><ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto" /><RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" /><RowDefinition Height="Auto" />
+                            </Grid.RowDefinitions>
+                            <TextBlock Grid.Row="0" Grid.Column="0" Text="健康检查命令" VerticalAlignment="Center" />
+                            <TextBox Grid.Row="0" Grid.Column="1" Grid.ColumnSpan="3" PlaceholderText="可选，例如 curl -f http://localhost/ || exit 1"
+                                     Text="{x:Bind ViewModel.HealthCheckCommand, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                            <TextBlock Grid.Row="1" Grid.Column="0" Text="间隔" VerticalAlignment="Center" />
+                            <TextBox Grid.Row="1" Grid.Column="1" PlaceholderText="例如 30s 或 1m30s"
+                                     Text="{x:Bind ViewModel.HealthInterval, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                            <TextBlock Grid.Row="1" Grid.Column="2" Text="超时" VerticalAlignment="Center" />
+                            <TextBox Grid.Row="1" Grid.Column="3" PlaceholderText="例如 5s"
+                                     Text="{x:Bind ViewModel.HealthTimeout, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                            <TextBlock Grid.Row="2" Grid.Column="0" Text="重试次数" VerticalAlignment="Center" />
+                            <TextBox Grid.Row="2" Grid.Column="1" PlaceholderText="正整数，例如 3"
+                                     Text="{x:Bind ViewModel.HealthRetries, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                            <TextBlock Grid.Row="2" Grid.Column="2" Text="启动宽限期" VerticalAlignment="Center" />
+                            <TextBox Grid.Row="2" Grid.Column="3" PlaceholderText="例如 10s"
+                                     Text="{x:Bind ViewModel.HealthStartPeriod, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                        </Grid>
+                        <TextBlock Text="{x:Bind ViewModel.ResourceError, Mode=OneWay}" FontSize="12" TextWrapping="Wrap"
+                                   Foreground="{ThemeResource SystemFillColorCriticalBrush}"
+                                   Visibility="{x:Bind conv:BoolConverters.TextToVisibility(ViewModel.ResourceError), Mode=OneWay}" />
+                        <TextBlock Text="{x:Bind ViewModel.AdvancedError, Mode=OneWay}" FontSize="12" TextWrapping="Wrap"
+                                   Foreground="{ThemeResource SystemFillColorCriticalBrush}"
+                                   Visibility="{x:Bind conv:BoolConverters.TextToVisibility(ViewModel.AdvancedError), Mode=OneWay}" />
+                    </StackPanel>
+                </ScrollViewer>
+            </TabViewItem>
+        </TabView>
+
+        <!-- 预览与底部操作区（始终可见） -->
+        <Border Grid.Row="3" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="0,1,0,0"
+                Background="{ThemeResource LayerFillColorDefaultBrush}" Padding="20,10,20,14">
+            <StackPanel Spacing="8">
+                <InfoBar Title="创建结果" IsOpen="{x:Bind ViewModel.IsOperationMessageOpen, Mode=TwoWay}"
+                         Severity="{x:Bind ViewModel.OperationSeverity, Mode=OneWay}"
+                         Message="{x:Bind ViewModel.OperationMessage, Mode=OneWay}" />
+                <TextBlock Text="{x:Bind ViewModel.ValidationSummary, Mode=OneWay}" FontSize="12" TextWrapping="Wrap"
+                           Foreground="{ThemeResource SystemFillColorCriticalBrush}"
+                           Visibility="{x:Bind conv:BoolConverters.TextToVisibility(ViewModel.ValidationSummary), Mode=OneWay}" />
+                <TextBlock Text="{x:Bind ViewModel.WarningsSummary, Mode=OneWay}" FontSize="12" TextWrapping="Wrap"
+                           Foreground="{ThemeResource SystemFillColorCautionBrush}"
+                           Visibility="{x:Bind conv:BoolConverters.ToVisibility(ViewModel.HasWarnings), Mode=OneWay}" />
+
+                <Expander Header="命令预览" IsExpanded="False" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
+                    <StackPanel Spacing="6">
+                        <Grid ColumnSpacing="8">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="220" />
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0" Text="预览模式" FontSize="12" VerticalAlignment="Center"
+                                       Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            <ComboBox Grid.Column="1" SelectedIndex="{x:Bind ViewModel.PreviewModeIndex, Mode=TwoWay}">
+                                <ComboBoxItem Content="仅创建（wslc create）" />
+                                <ComboBoxItem Content="创建并启动（wslc run -d）" />
+                            </ComboBox>
+                            <Button Grid.Column="2" Content="复制脱敏命令" Click="CopyPreview_Click" />
+                        </Grid>
+                        <Border Padding="10,8" CornerRadius="6" Background="{ThemeResource LogPaneBg}"
+                                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
+                            <TextBlock Text="{x:Bind ViewModel.PreviewText, Mode=OneWay}" FontFamily="Consolas"
+                                       FontSize="12" TextWrapping="Wrap" IsTextSelectionEnabled="True" />
+                        </Border>
+                        <TextBlock Text="{x:Bind ViewModel.PreviewNote, Mode=OneWay}" FontSize="11.5" TextWrapping="Wrap"
+                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                    </StackPanel>
+                </Expander>
+
+                <Grid ColumnSpacing="10">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <StackPanel Grid.Column="0" VerticalAlignment="Center" Spacing="4">
+                        <TextBlock Text="{x:Bind ViewModel.OperationStatus, Mode=OneWay}" FontSize="12"
+                                   TextTrimming="CharacterEllipsis"
+                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                        <ProgressBar IsIndeterminate="True" Height="3"
+                                     Visibility="{x:Bind conv:BoolConverters.ToVisibility(ViewModel.IsSubmitting), Mode=OneWay}" />
+                    </StackPanel>
+                    <Button Grid.Column="1" Content="取消" Click="CancelOperation_Click"
+                            Visibility="{x:Bind conv:BoolConverters.ToVisibility(ViewModel.IsSubmitting), Mode=OneWay}"
+                            IsEnabled="{x:Bind ViewModel.CanCancel, Mode=OneWay}" />
+                    <Button Grid.Column="2" Content="关闭" Click="Close_Click"
+                            IsEnabled="{x:Bind conv:BoolConverters.Not(ViewModel.IsSubmitting), Mode=OneWay}" />
+                    <Button Grid.Column="3" Content="仅创建" Command="{x:Bind ViewModel.CreateOnlyCommand}"
+                            IsEnabled="{x:Bind ViewModel.CanSubmit, Mode=OneWay}" />
+                    <Button Grid.Column="4" Content="创建并启动" Style="{StaticResource AccentButtonStyle}"
+                            Command="{x:Bind ViewModel.CreateAndStartCommand}"
+                            IsEnabled="{x:Bind ViewModel.CanSubmit, Mode=OneWay}" />
+                </Grid>
+            </StackPanel>
+        </Border>
+    </Grid>
+</Window>

@@ -259,7 +259,7 @@ public sealed partial class MainWindow : Window
     private async void MainWindow_Activated(object sender, WindowActivatedEventArgs e)
     {
         this.Activated -= MainWindow_Activated;
-        ViewModel.Activity.Start();
+        if (!App.UseFakeBackend) ViewModel.Activity.Start();
         await ViewModel.RefreshCommand.ExecuteAsync(null);
         // 无条件跑一次：首屏是概览页，且状态栏的 wslc 版本号也来自这里
         // （system info 是唯一的引擎版本来源）。

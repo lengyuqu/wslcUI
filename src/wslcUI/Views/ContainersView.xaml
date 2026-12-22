@@ -15,6 +15,7 @@
             <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
         </Grid.RowDefinitions>
 
@@ -22,7 +23,6 @@
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="Auto" />
                 <ColumnDefinition Width="220" />
-                <ColumnDefinition Width="Auto" />
                 <ColumnDefinition Width="*" />
                 <ColumnDefinition Width="Auto" />
             </Grid.ColumnDefinitions>
@@ -30,7 +30,28 @@
                        VerticalAlignment="Center" Margin="0,0,12,0" />
             <TextBox Grid.Column="1" PlaceholderText="搜索名称 / 镜像 / 端口…" VerticalAlignment="Center"
                      Text="{x:Bind ViewModel.SearchText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
-            <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="6">
+            <StackPanel Grid.Column="3" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                <TextBlock FontSize="12" VerticalAlignment="Center"
+                           Foreground="{ThemeResource TextFillColorSecondaryBrush}">
+                    <Run Text="排序 " /><Run Text="{x:Bind ViewModel.SortSummary, Mode=OneWay}" />
+                </TextBlock>
+                <Button Content="多选" Click="ToggleSelectMode_Click"
+                        Visibility="{x:Bind conv:BoolConverters.InvertToVisibility(ViewModel.IsSelectMode), Mode=OneWay}" />
+                <Button Content="刷新" Command="{x:Bind ViewModel.RefreshCommand}">
+                    <Button.KeyboardAccelerators>
+                        <KeyboardAccelerator Key="F5" />
+                    </Button.KeyboardAccelerators>
+                </Button>
+            </StackPanel>
+        </Grid>
+
+        <!-- 操作按钮独立一行，并允许横向滚动：三栏（详情面板打开）时也不会被裁掉。 -->
+        <ScrollViewer Grid.Row="1" Padding="12,0,12,8"
+                      HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled">
+            <StackPanel Orientation="Horizontal" Spacing="6">
+                <Button Content="创建容器" Click="OpenCreate_Click"
+                        IsEnabled="{x:Bind ViewModel.CanCreateContainer, Mode=OneWay}"
+                        ToolTipService.ToolTip="配置镜像、端口、挂载并创建持久化容器" />
                 <Button Content="启动" Command="{x:Bind ViewModel.StartCommand}"
                         IsEnabled="{x:Bind ViewModel.CanStartContainer, Mode=OneWay}" />
                 <Button Content="重启" Command="{x:Bind ViewModel.RestartCommand}"
@@ -48,23 +69,10 @@
                 <Button Content="强杀" Command="{x:Bind ViewModel.KillContainerCommand}"
                         IsEnabled="{x:Bind ViewModel.CanStopContainer, Mode=OneWay}" />
             </StackPanel>
-            <StackPanel Grid.Column="4" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
-                <TextBlock FontSize="12" VerticalAlignment="Center"
-                           Foreground="{ThemeResource TextFillColorSecondaryBrush}">
-                    <Run Text="排序 " /><Run Text="{x:Bind ViewModel.SortSummary, Mode=OneWay}" />
-                </TextBlock>
-                <Button Content="多选" Click="ToggleSelectMode_Click"
-                        Visibility="{x:Bind conv:BoolConverters.InvertToVisibility(ViewModel.IsSelectMode), Mode=OneWay}" />
-                <Button Content="刷新" Command="{x:Bind ViewModel.RefreshCommand}">
-                    <Button.KeyboardAccelerators>
-                        <KeyboardAccelerator Key="F5" />
-                    </Button.KeyboardAccelerators>
-                </Button>
-            </StackPanel>
-        </Grid>
+        </ScrollViewer>
 
         <!-- 批量操作条：仅 Select 模式可见 -->
-        <Grid Grid.Row="1" Padding="12,6"
+        <Grid Grid.Row="2" Padding="12,6"
               Background="{ThemeResource SystemFillColorNeutralBackgroundBrush}"
               ColumnSpacing="8"
               Visibility="{x:Bind conv:BoolConverters.ToVisibility(ViewModel.IsSelectMode), Mode=OneWay}">                                <Grid.ColumnDefinitions>
@@ -89,7 +97,7 @@
                     IsEnabled="{x:Bind ViewModel.CanBulkDelete, Mode=OneWay}" />
         </Grid>
 
-        <Grid Grid.Row="2" Padding="8,6" Margin="12,0"
+        <Grid Grid.Row="3" Padding="8,6" Margin="12,0"
               BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="0,0,0,1">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="1.3*" />
@@ -119,7 +127,7 @@
         <!-- SelectionMode 由多选开关切换：Single 时行为与从前完全一致
              （详情面板靠 SelectedItem 单选），Multiple 时用于批量操作。
              切换放在 SelectionChanged 回调里做，避免双向绑定互相触发。 -->
-        <ListView x:Name="ContainersList" Grid.Row="3" Margin="12,0"
+        <ListView x:Name="ContainersList" Grid.Row="4" Margin="12,0"
                   ItemsSource="{x:Bind ViewModel.FilteredContainers, Mode=OneWay}"
                   SelectedItem="{x:Bind ViewModel.SelectedContainer, Mode=TwoWay}"
                   SelectionMode="Single" Padding="0"
@@ -145,7 +153,8 @@
                             <ColumnDefinition Width="*" />
                         </Grid.ColumnDefinitions>
                         <TextBlock Grid.Column="0" Text="{x:Bind Name}" FontWeight="SemiBold"
-                                   TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                                   TextTrimming="CharacterEllipsis" VerticalAlignment="Center"
+                                   ToolTipService.ToolTip="{x:Bind Name}" />
                         <!-- 镜像在 col 1，与表头「镜像」按钮同列（曾误写成 col 0，
                              于是与名称叠在同一格、镜像整列空白）。 -->
                         <TextBlock Grid.Column="1" Text="{x:Bind Image, Mode=OneWay}" TextTrimming="CharacterEllipsis"
@@ -199,7 +208,7 @@
             </ListView.ItemTemplate>
         </ListView>
 
-        <StackPanel Grid.Row="3" Spacing="8" HorizontalAlignment="Center" VerticalAlignment="Center"
+        <StackPanel Grid.Row="4" Spacing="8" HorizontalAlignment="Center" VerticalAlignment="Center"
                     Visibility="{x:Bind conv:BoolConverters.InvertToVisibility(ViewModel.HasContainers), Mode=OneWay}">
             <StackPanel Visibility="{x:Bind conv:BoolConverters.InvertToVisibility(ViewModel.IsSearching), Mode=OneWay}">
                 <TextBlock Text="还没有容器" FontSize="14" FontWeight="SemiBold" HorizontalAlignment="Center"
@@ -208,9 +217,13 @@
                            FontSize="12.5" MaxWidth="380" TextWrapping="Wrap" TextAlignment="Center"
                            Margin="0,6,0,12"
                            Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
-                <Button Content="去拉取镜像" HorizontalAlignment="Center"
-                        Style="{StaticResource AccentButtonStyle}"
-                        Command="{x:Bind ViewModel.NavigateCommand}" CommandParameter="Images" />
+                <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Center">
+                    <Button Content="创建第一个容器" Click="OpenCreate_Click"
+                            Style="{StaticResource AccentButtonStyle}"
+                            IsEnabled="{x:Bind ViewModel.CanCreateContainer, Mode=OneWay}" />
+                    <Button Content="去拉取镜像"
+                            Command="{x:Bind ViewModel.NavigateCommand}" CommandParameter="Images" />
+                </StackPanel>
             </StackPanel>
             <StackPanel Visibility="{x:Bind conv:BoolConverters.ToVisibility(ViewModel.IsSearching), Mode=OneWay}">
                 <TextBlock Text="没有匹配的容器" FontSize="14" FontWeight="SemiBold" HorizontalAlignment="Center"

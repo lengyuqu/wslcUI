@@ -28,7 +28,7 @@ public static class LabelParser
         if (string.IsNullOrWhiteSpace(input)) return (labels, null);
 
         var seen = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var raw in input.Replace("\r\n", "\n").Split('\n'))
+        foreach (var raw in input.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n'))
         {
             var line = raw.Trim();
             if (line.Length == 0) continue;

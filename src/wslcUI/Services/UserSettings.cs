@@ -17,7 +17,16 @@ public static class UserSettings
     private static readonly string Dir = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "wslcUI");
-    private static readonly string FilePath = Path.Combine(Dir, "settings.json");
+    private static string FilePath
+    {
+        get
+        {
+            var overridePath = Environment.GetEnvironmentVariable("WSLCUI_SETTINGS_PATH");
+            return string.IsNullOrWhiteSpace(overridePath)
+                ? Path.Combine(Dir, "settings.json")
+                : overridePath;
+        }
+    }
 
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
@@ -67,4 +76,3 @@ public static class UserSettings
         }
     }
 }
-

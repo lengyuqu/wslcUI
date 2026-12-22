@@ -2,6 +2,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using wslcUI.Services;
+using wslcUI.Models;
 using wslcUI.ViewModels;
 
 namespace wslcUI.Views;
@@ -132,5 +133,11 @@ public sealed partial class DetailPaneView : UserControl
     {
         ViewModel.IsDetailFullPage = false;
         ViewModel.DetailPaneWidth = 380;
+    }
+
+    private void RunSelectedImage_Click(object sender, RoutedEventArgs e)
+    {
+        if (!ViewModel.ImagesPage.CanRunSelected || ViewModel.ImagesPage.SelectedItem is not ImageInfo image) return;
+        ContainerCreateWindow.Show(ViewModel, image);
     }
 }

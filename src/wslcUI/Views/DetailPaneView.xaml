@@ -284,6 +284,24 @@
                                     <ColumnDefinition Width="Auto" />
                                     <ColumnDefinition Width="*" />
                                 </Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" Text="来源" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                <TextBlock Grid.Column="1" HorizontalAlignment="Right" TextWrapping="Wrap"
+                                           Text="{x:Bind ViewModel.ImagesPage.SelectedItem.SourceLabel, Mode=OneWay}" />
+                            </Grid>
+                            <Grid Style="{StaticResource KvRowStyle}">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" Text="所属会话" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                <TextBlock Grid.Column="1" HorizontalAlignment="Right" TextWrapping="Wrap"
+                                           Text="{x:Bind ViewModel.ImagesPage.SelectedItem.Session, Mode=OneWay}" />
+                            </Grid>
+                            <Grid Style="{StaticResource KvRowStyle}">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
                                 <TextBlock Grid.Column="0" Text="仓库" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                                 <TextBlock Grid.Column="1" HorizontalAlignment="Right"
                                            Text="{x:Bind ViewModel.ImagesPage.SelectedItem.Repository, Mode=OneWay}" />
@@ -312,8 +330,9 @@
                                     <ColumnDefinition Width="*" />
                                 </Grid.ColumnDefinitions>
                                 <TextBlock Grid.Column="0" Text="摘要" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                                <TextBlock Grid.Column="1" HorizontalAlignment="Right" FontFamily="Consolas" FontSize="12" TextTrimming="CharacterEllipsis"
-                                           Text="{x:Bind ViewModel.ImagesPage.SelectedItem.DigestDisplay, Mode=OneWay}" />
+                                <TextBlock Grid.Column="1" HorizontalAlignment="Right" FontFamily="Consolas" FontSize="11"
+                                           TextWrapping="Wrap" TextAlignment="Right"
+                                           Text="{x:Bind ViewModel.ImagesPage.SelectedItem.DigestFullDisplay, Mode=OneWay}" />
                             </Grid>
                             <Grid Style="{StaticResource KvRowStyle}">
                                 <Grid.ColumnDefinitions>
@@ -321,10 +340,32 @@
                                     <ColumnDefinition Width="*" />
                                 </Grid.ColumnDefinitions>
                                 <TextBlock Grid.Column="0" Text="镜像 ID" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                                <TextBlock Grid.Column="1" HorizontalAlignment="Right" FontFamily="Consolas" FontSize="12"
-                                           Text="{x:Bind ViewModel.ImagesPage.SelectedItem.Id, Mode=OneWay}" />
+                                <TextBlock Grid.Column="1" HorizontalAlignment="Right" FontFamily="Consolas" FontSize="11"
+                                           TextWrapping="Wrap" TextAlignment="Right"
+                                           Text="{x:Bind ViewModel.ImagesPage.SelectedItem.IdDisplay, Mode=OneWay}" />
+                            </Grid>
+                            <Grid Style="{StaticResource KvRowStyle}">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" Text="可创建容器" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                <TextBlock Grid.Column="1" HorizontalAlignment="Right" TextWrapping="Wrap" TextAlignment="Right"
+                                           Text="{x:Bind ViewModel.ImagesPage.SelectedItem.RunnableDisplay, Mode=OneWay}" />
                             </Grid>
                         </StackPanel>
+                        <TextBlock Text="{x:Bind ViewModel.ImagesPage.SelectedRunReason, Mode=OneWay}"
+                                   FontSize="12" TextWrapping="Wrap"
+                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                   Visibility="{x:Bind conv:BoolConverters.TextToVisibility(ViewModel.ImagesPage.SelectedRunReason), Mode=OneWay}" />
+                        <Button Content="运行此镜像" HorizontalAlignment="Stretch"
+                                Click="RunSelectedImage_Click"
+                                IsEnabled="{x:Bind ViewModel.ImagesPage.CanRunSelected, Mode=OneWay}"
+                                ToolTipService.ToolTip="{x:Bind ViewModel.ImagesPage.SelectedRunReason, Mode=OneWay}" />
+                        <Button Content="在默认会话重新拉取" HorizontalAlignment="Stretch"
+                                Command="{x:Bind ViewModel.ImagesPage.PullToDefaultSessionCommand}"
+                                Visibility="{x:Bind conv:BoolConverters.ToVisibility(ViewModel.ImagesPage.CanPullToDefaultSession), Mode=OneWay}"
+                                ToolTipService.ToolTip="SDK 独有镜像需要重新下载到 CLI 默认会话，可能占用额外磁盘空间" />
                         <Button Content="删除镜像" HorizontalAlignment="Stretch" Margin="0,12,0,0"
                                 Command="{x:Bind ViewModel.ImagesPage.DeleteImageCommand}"
                                 IsEnabled="{x:Bind ViewModel.ImagesPage.CanAct, Mode=OneWay}"

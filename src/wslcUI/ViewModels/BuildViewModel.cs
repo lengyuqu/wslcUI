@@ -3,6 +3,7 @@ using CommunityToolkit.Mvvm.Input;
 using Microsoft.UI.Xaml.Controls;
 using Windows.Storage.Pickers;
 using WinRT.Interop;
+using wslcUI.Models;
 using wslcUI.Services;
 
 namespace wslcUI.ViewModels;
@@ -50,6 +51,8 @@ public sealed partial class BuildViewModel : ObservableObject
 
     [ObservableProperty] public partial bool HasBuildOutput { get; set; }
     [ObservableProperty] public partial bool CanBuild { get; set; }
+    [ObservableProperty] public partial ImageInfo? BuiltImage { get; set; }
+    [ObservableProperty] public partial bool CanRunBuiltImage { get; set; }
     private bool _isBuilding;
     public bool IsBuilding
     {
@@ -138,6 +141,8 @@ public sealed partial class BuildViewModel : ObservableObject
             IsBuilding = true;
             StatusRequested?.Invoke(this, $"构建 {tag} …");
             BuildOutput = "";
+            BuiltImage = null;
+            CanRunBuiltImage = false;
             progress = new BufferedLineProgress(lines =>
             {
                 if (!acceptingProgress || !ReferenceEquals(_cts, operation) || ct.IsCancellationRequested) return;
@@ -180,6 +185,8 @@ public sealed partial class BuildViewModel : ObservableObject
                 completionErrors.Publish<Exception>(this, ErrorRaised,
                     new InvalidOperationException("镜像构建已成功，但镜像列表刷新失败。", refreshFailure));
             }
+            BuiltImage = FindBuiltImage(tag);
+            CanRunBuiltImage = BuiltImage?.IsRunnable == true;
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
@@ -236,6 +243,14 @@ public sealed partial class BuildViewModel : ObservableObject
         if (!ReferenceEquals(_cts, operation)) return;
         OnPropertyChanged(nameof(CanCancel));
         StatusRequested?.Invoke(this, "已请求取消，等待构建进程退出…");
+    }
+
+    private ImageInfo? FindBuiltImage(string tag)
+    {
+        var matches = _resources.Images.Where(i =>
+            i.SourceKind == ImageSourceKind.CliDefaultSession &&
+            string.Equals(i.Reference, tag, StringComparison.OrdinalIgnoreCase)).Take(2).ToArray();
+        return matches.Length == 1 ? matches[0] : null;
     }
 }
 

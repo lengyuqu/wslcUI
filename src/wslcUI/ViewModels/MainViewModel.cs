@@ -81,6 +81,10 @@ public partial class MainViewModel : ObservableObject, IDisposable, IResourceAcc
     [NotifyPropertyChangedFor(nameof(ResourceSummaryText))]
     public partial ObservableCollection<ImageInfo> Images { get; set; } = new();
 
+    /// <summary>镜像来源查询警告（单来源失败时显示，不把失败当作资源不存在）。</summary>
+    [ObservableProperty] public partial string ImagesSourceWarning { get; set; } = "";
+    [ObservableProperty] public partial bool HasImagesSourceWarning { get; set; }
+
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(StatusBarSummary))]
     [NotifyPropertyChangedFor(nameof(ResourceSummaryText))]
@@ -334,6 +338,10 @@ public partial class MainViewModel : ObservableObject, IDisposable, IResourceAcc
     [ObservableProperty] public partial bool IsMaintenancePage { get; set; }
     [ObservableProperty] public partial bool IsEndpointsPage { get; set; }
     [ObservableProperty] public partial bool IsEventsPage { get; set; }
+    [ObservableProperty] public partial bool CanCreateContainer { get; set; } = true;
+
+    /// <summary>请求容器列表滚动到某个容器（创建成功后按可信 ID 定位）。</summary>
+    public event EventHandler<ContainerInfo>? ContainerRevealRequested;
 
     [ObservableProperty] public partial string SearchText { get; set; } = "";
     [ObservableProperty] public partial string SortedColumn { get; set; } = "";
@@ -767,6 +775,7 @@ public partial class MainViewModel : ObservableObject, IDisposable, IResourceAcc
 
     private void RecomputeCanStates()
     {
+        CanCreateContainer = !IsBusy;
         CanActOnContainer = !IsBusy && SelectedContainer is { } target && IsActionTargetValid(target, target.Id);
         CanStartContainer = CanActOnContainer && SelectedContainer is { IsStopped: true };
         CanStopContainer = CanActOnContainer && SelectedContainer is { IsRunning: true };
@@ -1699,12 +1708,118 @@ public partial class MainViewModel : ObservableObject, IDisposable, IResourceAcc
     public Task RefreshImagesAsync() => RefreshImagesAsync(CancellationToken.None);
     public async Task RefreshImagesAsync(CancellationToken ct)
     {
-        var i = await _client.ListImagesAsync(ct);
+        ImageListResult result;
+        if (_client is IImageSourceAwareClient aware)
+            result = await aware.ListImagesDetailedAsync(ct);
+        else
+            result = new ImageListResult { Images = await _client.ListImagesAsync(ct) };
         ct.ThrowIfCancellationRequested();
         if (_disposed) throw new OperationCanceledException();
-        Images = new ObservableCollection<ImageInfo>(i);
+        Images = new ObservableCollection<ImageInfo>(result.Images);
+        ImagesSourceWarning = string.Join("\n", result.Warnings.Select(w => w.Message));
+        HasImagesSourceWarning = result.Warnings.Count > 0;
         Maintenance.Recompute();
         UpdateDashboardSummary();
+    }
+
+    // ---------------- 创建容器窗口的全局互斥/完成定位 ----------------
+
+    /// <summary>创建窗口提交前占用与主刷新/其它页相同的全局操作锁。</summary>
+    public bool TryBeginCreateOperation(out CancellationToken ct) => TryBeginOp(out ct);
+
+    /// <summary>请求取消创建进程；是否已创建仍需窗口等待后端复验结果。</summary>
+    public void CancelCreateOperation() => _opCts?.Cancel();
+
+    /// <summary>释放创建窗口持有的全局操作锁。</summary>
+    public void EndCreateOperation() => EndOp();
+
+    /// <summary>
+    /// 创建/运行返回后刷新受影响资源并按可信 ID 定位新容器。刷新失败只写入
+    /// Warnings，不会把已创建的结果改判为失败；不会重新提交创建请求。
+    /// </summary>
+    public async Task<ContainerCreationRefreshReport> RefreshAfterContainerCreationAsync(
+        string? containerId, bool expectContainer = true, CancellationToken ct = default)
+    {
+        var warnings = new List<string>();
+        var id = WslcCli.NormalizeContainerId(containerId);
+        if (!string.IsNullOrWhiteSpace(id))
+        {
+            for (var attempt = 0; attempt < 3; attempt++)
+            {
+                try
+                {
+                    await RefreshContainersAsync(ct);
+                    if (WslcCli.FindTrustedContainer(Containers, id) is not null) break;
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    if (attempt == 2) warnings.Add($"容器列表刷新失败：{ex.Message}");
+                }
+                if (attempt < 2)
+                    await Task.Delay(150 * (attempt + 1), ct);
+            }
+        }
+        else
+        {
+            try { await RefreshContainersAsync(ct); }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            { warnings.Add($"容器列表刷新失败：{ex.Message}"); }
+        }
+
+        try { await RefreshImagesAsync(ct); }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        { warnings.Add($"镜像列表刷新失败：{ex.Message}"); }
+        try { await RefreshNetworksAsync(ct); }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        { warnings.Add($"网络列表刷新失败：{ex.Message}"); }
+        try { await RefreshVolumesAsync(ct); }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        { warnings.Add($"卷列表刷新失败：{ex.Message}"); }
+        try { await RefreshStatsCoreAsync(ct); }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        { warnings.Add($"统计快照刷新失败：{ex.Message}"); }
+        Maintenance.Recompute();
+        Ports.Rebuild();
+        UpdateDashboardSummary();
+
+        if (string.IsNullOrWhiteSpace(id))
+        {
+            if (expectContainer && !warnings.Any(w => w.StartsWith("容器列表刷新失败", StringComparison.Ordinal)))
+                warnings.Add("创建结果未提供可信容器 ID，未自动定位；请手动刷新列表核实。");
+            return new ContainerCreationRefreshReport(false, null, warnings);
+        }
+        var target = WslcCli.FindTrustedContainer(Containers, id);
+        if (target is null)
+        {
+            if (!warnings.Any(w => w.StartsWith("容器列表刷新失败", StringComparison.Ordinal)))
+                warnings.Add("容器列表中暂未找到新容器，请手动刷新核实（不要重复提交创建）。");
+            return new ContainerCreationRefreshReport(false, null, warnings);
+        }
+        var located = LocateContainer(target);
+        if (!located)
+            warnings.Add("已刷新资源，但自动定位容器失败；请在容器页手动选择。");
+        return new ContainerCreationRefreshReport(located, target.Name, warnings);
+    }
+
+    private bool LocateContainer(ContainerInfo target)
+    {
+        if (!Containers.Any(c => ReferenceEquals(c, target))) return false;
+        if (IsSelectMode)
+        {
+            IsSelectMode = false;
+            SetBulkSelection(Array.Empty<string>());
+        }
+        SearchText = "";
+        Navigate("Containers");
+        IsDetailFullPage = false;
+        IsDetailOpen = true;
+        ApplyFilter();
+        if (!FilteredContainers.Any(c => ReferenceEquals(c, target))) return false;
+        SelectedContainer = target;
+        if (!ReferenceEquals(SelectedContainer, target) ||
+            !Containers.Any(c => ReferenceEquals(c, target))) return false;
+        ContainerRevealRequested?.Invoke(this, target);
+        return true;
     }
 
     public Task RefreshVolumesAsync() => RefreshVolumesAsync(CancellationToken.None);

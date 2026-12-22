@@ -57,7 +57,7 @@ namespace wslcUI.Services;
 /// 探针都建立在表格形态上，收益不抵重构风险）。
 /// </para>
 /// </summary>
-internal static class WslcCli
+internal static partial class WslcCli
 {
     /// <summary>wslc.exe 的默认安装位置（`wsl --install` 的落点）。</summary>
     private const string DefaultExe = @"C:\Program Files\WSL\wslc.exe";
@@ -131,16 +131,20 @@ internal static class WslcCli
 
     public static async Task<IReadOnlyList<ContainerInfo>> ListContainersAsync(CancellationToken ct)
     {
-        // `-a` so stopped containers show too; `--no-trunc` would widen the ID
-        // column past 12 chars. We truncate to a short ID ourselves.
-        var (exit, stdout, stderr) = await RunAsync(new[] { "list", "-a" }, ct).ConfigureAwait(false);
+        // `-a` so stopped containers show too; `--no-trunc` returns the full ID
+        // (64 hex), which v1.6.0 prefers for all identity checks. Older wslc
+        // versions that ignore the flag still parse through the same columns.
+        var (exit, stdout, stderr) = await RunAsync(new[] { "list", "-a", "--no-trunc" }, ct).ConfigureAwait(false);
         return exit == 0 ? ParseContainerList(stdout) : throw CliFailed("wslc list", exit, stderr);
     }
 
     // ---- images (CLI bridge: Session.GetImages sees only the SDK's own store) ----
     public static async Task<IReadOnlyList<ImageInfo>> ListImagesAsync(CancellationToken ct)
     {
-        var (exit, stdout, stderr) = await RunAsync(new[] { "images" }, ct).ConfigureAwait(false);
+        // `--no-trunc` gives the full image ID and `--digests` gives the registry
+        // digest; both are part of the image's business identity. The parser also
+        // accepts the older five-column output (Digest empty) for fixtures/older CLI.
+        var (exit, stdout, stderr) = await RunAsync(new[] { "images", "--no-trunc", "--digests" }, ct).ConfigureAwait(false);
         return exit == 0 ? ParseImageList(stdout) : throw CliFailed("wslc images", exit, stderr);
     }
 
@@ -2243,6 +2247,8 @@ internal static class WslcCli
         if (repoIdx < 0) repoIdx = FindColumn(boundaries, headerLine, "REPOSITORY");
         var tagIdx = FindColumn(boundaries, headerLine, "标记");
         if (tagIdx < 0) tagIdx = FindColumn(boundaries, headerLine, "TAG");
+        var digestIdx = FindColumn(boundaries, headerLine, "摘要");
+        if (digestIdx < 0) digestIdx = FindColumn(boundaries, headerLine, "DIGEST");
         var idIdx = FindColumn(boundaries, headerLine, "图像 ID");
         if (idIdx < 0) idIdx = FindColumn(boundaries, headerLine, "IMAGE ID");
         var sizeIdx = FindColumn(boundaries, headerLine, "大小");
@@ -2264,12 +2270,17 @@ internal static class WslcCli
             var id = cells[idIdx];
             if (id.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase))
                 id = id[7..];
+            var digest = digestIdx >= 0 && cells.Count > digestIdx ? cells[digestIdx].Trim() : "";
+            if (digest is "<none>" or "N/A") digest = "";
             result.Add(new ImageInfo
             {
                 Repository = cells[repoIdx],
                 Tag = tagIdx >= 0 && cells.Count > tagIdx ? cells[tagIdx] : "",
                 Id = id,
                 Size = sizeIdx >= 0 && cells.Count > sizeIdx ? cells[sizeIdx] : "",
+                Digest = digest,
+                SourceKind = ImageSourceKind.CliDefaultSession,
+                Session = "default",
             });
         }
         return result;

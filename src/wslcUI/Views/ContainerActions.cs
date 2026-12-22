@@ -46,6 +46,11 @@ internal static class ContainerActions
     /// </summary>
     public static void OpenFiles(MainViewModel viewModel, ContainerInfo target)
     {
+        if (App.UseFakeBackend)
+        {
+            ShowFakeIsolationMessage(viewModel);
+            return;
+        }
         var identity = CaptureIdentity(target, () => viewModel.Containers);
         if (!IsSelected(viewModel, target) || !identity.IsCurrent())
         {
@@ -58,6 +63,11 @@ internal static class ContainerActions
     private static async Task OpenInteractiveAsync(
         MainViewModel viewModel, ContainerInfo target, XamlRoot? xamlRoot, TerminalWindow.Mode mode)
     {
+        if (App.UseFakeBackend)
+        {
+            ShowFakeIsolationMessage(viewModel);
+            return;
+        }
         var identity = CaptureIdentity(target, () => viewModel.Containers);
         if (!IsSelected(viewModel, target) || !identity.IsCurrent())
         {
@@ -106,6 +116,15 @@ internal static class ContainerActions
         viewModel.Status = message;
         viewModel.InfoMessage = message;
         viewModel.InfoSeverity = InfoBarSeverity.Warning;
+        viewModel.IsInfoBarOpen = true;
+    }
+
+    private static void ShowFakeIsolationMessage(MainViewModel viewModel)
+    {
+        const string message = "当前为 Fake 隔离验收模式：终端/附加/文件浏览会连接真实后端，已禁用这些入口。";
+        viewModel.Status = message;
+        viewModel.InfoMessage = message;
+        viewModel.InfoSeverity = InfoBarSeverity.Informational;
         viewModel.IsInfoBarOpen = true;
     }
 
