@@ -54,7 +54,7 @@ public sealed partial class ImagesView : UserControl
     {
         var references = ImagesList.SelectedItems
             .OfType<ImageInfo>()
-            .Select(i => i.Reference)
+            .Select(i => i.BusinessKey)
             .ToList();
         ViewModel.ImagesPage.SetSelection(references);
     }
@@ -89,5 +89,11 @@ public sealed partial class ImagesView : UserControl
         if (!ViewModel.ImagesPage.IsSelectMode) return;
         ImagesList.SelectedItems.Clear();
         ViewModel.ImagesPage.SetSelection(Array.Empty<string>());
+    }
+
+    private void RunSelectedImage_Click(object sender, RoutedEventArgs e)
+    {
+        if (!ViewModel.ImagesPage.CanRunSelected || ViewModel.ImagesPage.SelectedItem is not { } image) return;
+        ContainerCreateWindow.Show(ViewModel, image);
     }
 }

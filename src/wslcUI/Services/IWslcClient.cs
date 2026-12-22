@@ -27,6 +27,21 @@ public interface IWslcClient
     /// <summary>Runs a command inside a throwaway container and returns combined output.</summary>
     Task<string> RunAndCaptureAsync(string image, string[] command, CancellationToken ct = default);
 
+    /// <summary>
+    /// 按结构化参数仅创建持久化容器（CLI 默认会话，<c>wslc create</c>），不自动删除。
+    /// 结果区分创建失败、部分成功与结果待确认；调用方不得因取消/失败自动重复提交。
+    /// </summary>
+    Task<ContainerCreateResult> CreateContainerAsync(
+        ContainerCreateOptions options, CancellationToken ct = default);
+
+    /// <summary>
+    /// 按结构化参数创建并后台启动持久化容器（<c>wslc run -d</c>），不阻塞 GUI、不自动删除。
+    /// </summary>
+    Task<ContainerCreateResult> RunContainerAsync(
+        ContainerCreateOptions options,
+        IProgress<string>? progress = null,
+        CancellationToken ct = default);
+
     Task StartAsync(string name, CancellationToken ct = default);
 
     Task StopAsync(string name, CancellationToken ct = default);
@@ -42,6 +57,9 @@ public interface IWslcClient
 
     /// <summary>Removes an image by reference (CLI bridge: `wslc image rm`).</summary>
     Task DeleteImageAsync(string reference, CancellationToken ct = default);
+
+    /// <summary>来源感知的镜像删除：CLI 只走默认会话，SDK 只走 SDK 会话并精确复验。</summary>
+    Task DeleteImageAsync(ImageInfo image, CancellationToken ct = default);
 
     /// <summary>Builds an image from a Dockerfile in <paramref name="contextDir"/> (CLI bridge: `wslc build -t`).</summary>
     Task BuildImageAsync(
@@ -175,8 +193,19 @@ public interface IWslcClient
         IProgress<string>? progress = null,
         CancellationToken ct = default);
 
+    /// <summary>来源感知的镜像推送（仅 CLI 默认会话镜像）。</summary>
+    Task PushImageAsync(
+        ImageInfo image,
+        bool allTags = false,
+        bool quiet = false,
+        IProgress<string>? progress = null,
+        CancellationToken ct = default);
+
     /// <summary>给镜像打标签（CLI bridge: <c>wslc image tag &lt;source&gt; &lt;target&gt;</c>）。</summary>
     Task TagImageAsync(string source, string target, CancellationToken ct = default);
+
+    /// <summary>来源感知的镜像打标签（仅 CLI 默认会话镜像）。</summary>
+    Task TagImageAsync(ImageInfo source, string target, CancellationToken ct = default);
 
     /// <summary>
     /// 导出镜像为 tar 归档（CLI bridge: <c>wslc image save -o &lt;output&gt; &lt;image&gt;...</c>）。

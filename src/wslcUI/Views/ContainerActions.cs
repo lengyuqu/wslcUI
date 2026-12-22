@@ -1,5 +1,7 @@
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using wslcUI.Models;
+using wslcUI.Services;
 using wslcUI.Terminal;
 using wslcUI.ViewModels;
 
@@ -24,28 +26,107 @@ internal static class ContainerActions
     /// 开窗前先做健康预检：机器级 attach 故障时（子进程 0xC0000142 启动即死）
     /// 弹诊断，而不是开一个永远黑屏的死窗口。
     /// </summary>
-    public static async Task OpenTerminalAsync(string containerName, XamlRoot? xamlRoot)
+    public static Task OpenTerminalAsync(MainViewModel viewModel, ContainerInfo target, XamlRoot? xamlRoot)
     {
-        if (!await EnsureConPtyHealthyAsync(xamlRoot)) return;
-        new TerminalWindow(containerName).Activate();
+        return OpenInteractiveAsync(viewModel, target, xamlRoot, TerminalWindow.Mode.Exec);
     }
 
     /// <summary>
     /// 附加到运行中容器的前台进程（<c>wslc attach</c>），
     /// 区别于 exec 的「启动一个新进程」。调用方负责确认容器 Running。
     /// </summary>
-    public static async Task OpenAttachAsync(string containerName, XamlRoot? xamlRoot)
+    public static Task OpenAttachAsync(MainViewModel viewModel, ContainerInfo target, XamlRoot? xamlRoot)
     {
-        if (!await EnsureConPtyHealthyAsync(xamlRoot)) return;
-        new TerminalWindow(containerName, TerminalWindow.Mode.Attach).Activate();
+        return OpenInteractiveAsync(viewModel, target, xamlRoot, TerminalWindow.Mode.Attach);
     }
 
     /// <summary>
     /// 打开容器内文件浏览窗口。与 exec 同源限制：<c>wslc exec</c> 需要容器
     /// **正在运行**，所以调用方必须先用 <c>CanAttachContainer</c> 守门。
     /// </summary>
-    public static void OpenFiles(string containerName) =>
-        new ContainerFilesWindow(containerName).Activate();
+    public static void OpenFiles(MainViewModel viewModel, ContainerInfo target)
+    {
+        if (App.UseFakeBackend)
+        {
+            ShowFakeIsolationMessage(viewModel);
+            return;
+        }
+        var identity = CaptureIdentity(target, () => viewModel.Containers);
+        if (!IsSelected(viewModel, target) || !identity.IsCurrent())
+        {
+            ShowIdentityError(viewModel);
+            return;
+        }
+        new ContainerFilesWindow(identity).Activate();
+    }
+
+    private static async Task OpenInteractiveAsync(
+        MainViewModel viewModel, ContainerInfo target, XamlRoot? xamlRoot, TerminalWindow.Mode mode)
+    {
+        if (App.UseFakeBackend)
+        {
+            ShowFakeIsolationMessage(viewModel);
+            return;
+        }
+        var identity = CaptureIdentity(target, () => viewModel.Containers);
+        if (!IsSelected(viewModel, target) || !identity.IsCurrent())
+        {
+            ShowIdentityError(viewModel);
+            return;
+        }
+
+        var launched = await LaunchAfterPreflightAsync(identity,
+            () => IsSelected(viewModel, target),
+            () => EnsureConPtyHealthyAsync(xamlRoot),
+            id => new TerminalWindow(identity.Name, id, mode).Activate());
+        if (!launched && (!identity.IsCurrent() || !IsSelected(viewModel, target)))
+            ShowIdentityError(viewModel);
+    }
+
+    // 保持不依赖窗口/真实 ConPTY 的接缝，便于确定性测试等待中的身份变化。
+    internal static async Task<bool> LaunchAfterPreflightAsync(ContainerIdentityLease identity,
+        Func<bool> stillSelected, Func<Task<bool>> preflight, Action<string> launch)
+    {
+        if (!identity.IsCurrent() || !stillSelected()) return false;
+        if (!await preflight()) return false;
+        if (!identity.IsCurrent() || !stillSelected()) return false;
+        launch(identity.Id);
+        return true;
+    }
+
+    private static bool IsSelected(MainViewModel viewModel, ContainerInfo target) =>
+        viewModel.CanAttachContainer && ReferenceEquals(viewModel.SelectedContainer, target);
+
+    internal static ContainerIdentityLease CaptureIdentity(
+        ContainerInfo target, Func<IReadOnlyCollection<ContainerInfo>> getContainers)
+    {
+        var name = target.Name;
+        var id = target.Id;
+        return new ContainerIdentityLease(name, id, () =>
+        {
+            var result = StatsContainerNavigationResolver.Resolve(name, id, getContainers());
+            return target.IsRunning && string.Equals(target.Name, name, StringComparison.Ordinal) &&
+                result.IsSuccess && ReferenceEquals(result.Target, target);
+        });
+    }
+
+    private static void ShowIdentityError(MainViewModel viewModel)
+    {
+        const string message = "容器身份已变化或无法确认；请刷新列表后重新选择。";
+        viewModel.Status = message;
+        viewModel.InfoMessage = message;
+        viewModel.InfoSeverity = InfoBarSeverity.Warning;
+        viewModel.IsInfoBarOpen = true;
+    }
+
+    private static void ShowFakeIsolationMessage(MainViewModel viewModel)
+    {
+        const string message = "当前为 Fake 隔离验收模式：终端/附加/文件浏览会连接真实后端，已禁用这些入口。";
+        viewModel.Status = message;
+        viewModel.InfoMessage = message;
+        viewModel.InfoSeverity = InfoBarSeverity.Informational;
+        viewModel.IsInfoBarOpen = true;
+    }
 
     /// <summary>
     /// ConPTY 健康预检（内部带 5 分钟缓存）。探测要起一次 conhost 并等子进程退出

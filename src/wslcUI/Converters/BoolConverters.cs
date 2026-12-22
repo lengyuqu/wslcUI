@@ -20,4 +20,14 @@ public static class BoolConverters
 
     public static Visibility InvertNullToVisibility(object? value) =>
         value is null ? Visibility.Visible : Visibility.Collapsed;
+
+    public static Visibility TextToVisibility(string? value) =>
+        string.IsNullOrWhiteSpace(value) ? Visibility.Collapsed : Visibility.Visible;
+
+    public static bool Not(bool value) => !value;
+
+    public static bool IsZero(int value) => value == 0;
+
+    public static Visibility IsZeroToVisibility(int value) =>
+        value == 0 ? Visibility.Visible : Visibility.Collapsed;
 }

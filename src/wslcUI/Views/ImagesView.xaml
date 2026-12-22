@@ -20,82 +20,108 @@
             <RowDefinition Height="*" />      <!-- 5 列表 / 空态 -->
         </Grid.RowDefinitions>
 
-        <Grid Grid.Row="0" Padding="12,8" ColumnSpacing="8">
-            <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="Auto" />
-                <ColumnDefinition Width="220" />
-                <ColumnDefinition Width="240" />
-                <ColumnDefinition Width="Auto" />
-                <ColumnDefinition Width="Auto" />
-                <ColumnDefinition Width="*" />
-                <ColumnDefinition Width="Auto" />
-            </Grid.ColumnDefinitions>
-            <TextBlock Grid.Column="0" Text="镜像" FontSize="15" FontWeight="SemiBold"
-                       VerticalAlignment="Center" Margin="0,0,12,0" />
-            <TextBox Grid.Column="1" PlaceholderText="搜索仓库 / 标签…" VerticalAlignment="Center"
-                     Text="{x:Bind ViewModel.ImagesPage.SearchText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
-            <TextBox Grid.Column="2" PlaceholderText="镜像引用 (如 alpine:latest)" VerticalAlignment="Center"
-                     Text="{x:Bind ViewModel.ImagesPage.PullReference, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
-            <Button Grid.Column="3" Content="拉取" Style="{StaticResource AccentButtonStyle}"
-                    Command="{x:Bind ViewModel.ImagesPage.PullCommand}"
-                    IsEnabled="{x:Bind ViewModel.ImagesPage.CanPull, Mode=OneWay}" />
-            <!-- 取消（吸收自 wslstack）：拉取/推送进行中才出现；取消会杀掉 wslc 进程树。 -->
-            <Button Grid.Column="4" Content="取消" VerticalAlignment="Center"
-                    Command="{x:Bind ViewModel.ImagesPage.CancelWorkCommand}"
-                    Visibility="{x:Bind conv:BoolConverters.ToVisibility(ViewModel.ImagesPage.CanCancel), Mode=OneWay}" />
-            <StackPanel Grid.Column="6" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
-                <TextBlock FontSize="12" VerticalAlignment="Center"
-                           Foreground="{ThemeResource TextFillColorSecondaryBrush}">
-                    <Run Text="排序 " /><Run Text="{x:Bind ViewModel.ImagesPage.SortSummary, Mode=OneWay}" />
-                </TextBlock>
-                <Button Content="多选" Click="ToggleSelectMode_Click"
-                        Visibility="{x:Bind conv:BoolConverters.InvertToVisibility(ViewModel.ImagesPage.IsSelectMode), Mode=OneWay}" />
-                <Button Content="刷新" Command="{x:Bind ViewModel.RefreshCommand}" />
-            </StackPanel>
-        </Grid>
+        <!-- 顶部工具分两行：搜索/刷新 + 拉取/运行，避免详情面板打开时按钮被裁掉。 -->
+        <StackPanel Grid.Row="0" Padding="12,8" Spacing="6">
+            <Grid ColumnSpacing="8">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="220" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBlock Grid.Column="0" Text="镜像" FontSize="15" FontWeight="SemiBold"
+                           VerticalAlignment="Center" Margin="0,0,12,0" />
+                <TextBox Grid.Column="1" PlaceholderText="搜索仓库 / 标签 / 来源…" VerticalAlignment="Center"
+                         Text="{x:Bind ViewModel.ImagesPage.SearchText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                <StackPanel Grid.Column="3" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                    <TextBlock FontSize="12" VerticalAlignment="Center"
+                               Foreground="{ThemeResource TextFillColorSecondaryBrush}">
+                        <Run Text="排序 " /><Run Text="{x:Bind ViewModel.ImagesPage.SortSummary, Mode=OneWay}" />
+                    </TextBlock>
+                    <Button Content="多选" Click="ToggleSelectMode_Click"
+                            Visibility="{x:Bind conv:BoolConverters.InvertToVisibility(ViewModel.ImagesPage.IsSelectMode), Mode=OneWay}" />
+                    <Button Content="刷新" Command="{x:Bind ViewModel.RefreshCommand}" />
+                </StackPanel>
+            </Grid>
+            <Grid ColumnSpacing="8">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="240" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                </Grid.ColumnDefinitions>
+                <TextBlock Grid.Column="0" Text="拉取" FontSize="12.5" VerticalAlignment="Center"
+                           Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                <TextBox Grid.Column="1" PlaceholderText="镜像引用 (如 alpine:latest)" VerticalAlignment="Center"
+                         Text="{x:Bind ViewModel.ImagesPage.PullReference, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                <Button Grid.Column="2" Content="拉取" Style="{StaticResource AccentButtonStyle}"
+                        Command="{x:Bind ViewModel.ImagesPage.PullCommand}"
+                        IsEnabled="{x:Bind ViewModel.ImagesPage.CanPull, Mode=OneWay}" />
+                <Button Grid.Column="3" Content="取消" VerticalAlignment="Center"
+                        Command="{x:Bind ViewModel.ImagesPage.CancelWorkCommand}"
+                        Visibility="{x:Bind conv:BoolConverters.ToVisibility(ViewModel.ImagesPage.CanCancel), Mode=OneWay}" />
+                <Button Grid.Column="4" Content="运行" Click="RunSelectedImage_Click"
+                        IsEnabled="{x:Bind ViewModel.ImagesPage.CanRunSelected, Mode=OneWay}"
+                        ToolTipService.ToolTip="{x:Bind ViewModel.ImagesPage.SelectedRunReason, Mode=OneWay}" />
+            </Grid>
+        </StackPanel>
 
-        <!-- 出向操作行：镜像仓库登录 / 打标签 / 推送 -->
-        <Grid Grid.Row="1" Padding="12,0,12,8" ColumnSpacing="6">
-            <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="Auto" />
-                <ColumnDefinition Width="180" />
-                <ColumnDefinition Width="140" />
-                <ColumnDefinition Width="Auto" />
-                <ColumnDefinition Width="Auto" />
-                <ColumnDefinition Width="240" />
-                <ColumnDefinition Width="Auto" />
-                <ColumnDefinition Width="*" />
-            </Grid.ColumnDefinitions>
-            <TextBlock Grid.Column="0" Text="仓库" FontSize="12.5" VerticalAlignment="Center"
-                       Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-            <TextBox Grid.Column="1" PlaceholderText="服务器（留空=默认）" VerticalAlignment="Center"
-                     Text="{x:Bind ViewModel.ImagesPage.RegistryServer, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
-            <TextBox Grid.Column="2" PlaceholderText="用户名" VerticalAlignment="Center"
-                     Text="{x:Bind ViewModel.ImagesPage.RegistryUser, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
-            <Button Grid.Column="3" Content="登录" MinWidth="72"
-                    Command="{x:Bind ViewModel.ImagesPage.RegistryLoginCommand}" />
-            <Button Grid.Column="4" Content="注销" MinWidth="72"
-                    Command="{x:Bind ViewModel.ImagesPage.RegistryLogoutCommand}" />
-            <TextBox Grid.Column="5" PlaceholderText="目标标签（如 reg.example.com/app:v1）" VerticalAlignment="Center"
-                     Text="{x:Bind ViewModel.ImagesPage.TagTarget, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
-            <Button Grid.Column="6" Content="打标签" MinWidth="86"
-                    Command="{x:Bind ViewModel.ImagesPage.TagImageCommand}"
-                    IsEnabled="{x:Bind ViewModel.ImagesPage.CanTag, Mode=OneWay}" />
-            <StackPanel Grid.Column="7" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-                <TextBlock FontSize="12" VerticalAlignment="Center"
+        <!-- 出向操作分两行：仓库登录 + 标签/推送，窄内容区也能完整访问。 -->
+        <StackPanel Grid.Row="1" Padding="12,0,12,8" Spacing="6">
+            <Grid ColumnSpacing="6">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="180" />
+                    <ColumnDefinition Width="140" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                </Grid.ColumnDefinitions>
+                <TextBlock Grid.Column="0" Text="仓库" FontSize="12.5" VerticalAlignment="Center"
+                           Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                <TextBox Grid.Column="1" PlaceholderText="服务器（留空=默认）" VerticalAlignment="Center"
+                         Text="{x:Bind ViewModel.ImagesPage.RegistryServer, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                <TextBox Grid.Column="2" PlaceholderText="用户名" VerticalAlignment="Center"
+                         Text="{x:Bind ViewModel.ImagesPage.RegistryUser, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                <Button Grid.Column="3" Content="登录" MinWidth="64"
+                        Command="{x:Bind ViewModel.ImagesPage.RegistryLoginCommand}" />
+                <Button Grid.Column="4" Content="注销" MinWidth="64"
+                        Command="{x:Bind ViewModel.ImagesPage.RegistryLogoutCommand}" />
+                <TextBlock Grid.Column="5" FontSize="12" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                            Text="{x:Bind ViewModel.ImagesPage.RegistryStatusText, Mode=OneWay}" />
-                <Button Content="推送选中镜像" Style="{StaticResource AccentButtonStyle}"
+            </Grid>
+            <Grid ColumnSpacing="6">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <TextBlock Grid.Column="0" Text="标签" FontSize="12.5" VerticalAlignment="Center"
+                           Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                <TextBox Grid.Column="1" PlaceholderText="目标标签（如 reg.example.com/app:v1）" VerticalAlignment="Center"
+                         Text="{x:Bind ViewModel.ImagesPage.TagTarget, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                <Button Grid.Column="2" Content="打标签" MinWidth="72"
+                        Command="{x:Bind ViewModel.ImagesPage.TagImageCommand}"
+                        IsEnabled="{x:Bind ViewModel.ImagesPage.CanTag, Mode=OneWay}" />
+                <Button Grid.Column="3" Content="推送选中镜像" Style="{StaticResource AccentButtonStyle}"
                         Command="{x:Bind ViewModel.ImagesPage.PushImageCommand}"
                         IsEnabled="{x:Bind ViewModel.ImagesPage.CanPush, Mode=OneWay}" />
-            </StackPanel>
-        </Grid>
+            </Grid>
+        </StackPanel>
 
-        <StackPanel Grid.Row="2" Padding="12,0,12,4"
-                    Visibility="{x:Bind conv:BoolConverters.ToVisibility(ViewModel.ImagesPage.HasPushOutput), Mode=OneWay}">
-            <TextBlock Text="{x:Bind ViewModel.ImagesPage.PushOutput, Mode=OneWay}"
-                       FontSize="11.5" FontFamily="Consolas" TextWrapping="Wrap"
-                       MaxHeight="72" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+        <StackPanel Grid.Row="2" Padding="12,0,12,4">
+            <InfoBar Title="镜像来源提示" Severity="Warning" IsClosable="False"
+                     IsOpen="{x:Bind ViewModel.HasImagesSourceWarning, Mode=OneWay}"
+                     Message="{x:Bind ViewModel.ImagesSourceWarning, Mode=OneWay}" />
+            <StackPanel Visibility="{x:Bind conv:BoolConverters.ToVisibility(ViewModel.ImagesPage.HasPushOutput), Mode=OneWay}">
+                <TextBlock Text="{x:Bind ViewModel.ImagesPage.PushOutput, Mode=OneWay}"
+                           FontSize="11.5" FontFamily="Consolas" TextWrapping="Wrap"
+                           MaxHeight="72" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+            </StackPanel>
         </StackPanel>
 
         <!-- 批量操作条：仅多选模式可见（交互对齐容器页 Select 模式，能力吸收自 wslstack）。 -->
@@ -126,18 +152,21 @@
         <Grid Grid.Row="4" Padding="8,6" Margin="12,0"
               BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="0,0,0,1">
             <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="1.5*" />
-                <ColumnDefinition Width="110" />
-                <ColumnDefinition Width="120" />
+                <ColumnDefinition Width="1.4*" />
+                <ColumnDefinition Width="86" />
+                <ColumnDefinition Width="62" />
+                <ColumnDefinition Width="100" />
                 <ColumnDefinition Width="*" />
             </Grid.ColumnDefinitions>
             <Button Grid.Column="0" Content="仓库" Style="{StaticResource HeaderButtonStyle}"
                     Command="{x:Bind ViewModel.ImagesPage.SortByCommand}" CommandParameter="Repository" />
             <Button Grid.Column="1" Content="标签" Style="{StaticResource HeaderButtonStyle}"
                     Command="{x:Bind ViewModel.ImagesPage.SortByCommand}" CommandParameter="Tag" />
-            <Button Grid.Column="2" Content="大小" Style="{StaticResource HeaderButtonStyle}"
+            <Button Grid.Column="2" Content="来源" Style="{StaticResource HeaderButtonStyle}"
+                    Command="{x:Bind ViewModel.ImagesPage.SortByCommand}" CommandParameter="Source" />
+            <Button Grid.Column="3" Content="大小" Style="{StaticResource HeaderButtonStyle}"
                     Command="{x:Bind ViewModel.ImagesPage.SortByCommand}" CommandParameter="Size" />
-            <TextBlock Grid.Column="3" Text="摘要" FontSize="12" FontWeight="SemiBold"
+            <TextBlock Grid.Column="4" Text="摘要" FontSize="12" FontWeight="SemiBold"
                        VerticalAlignment="Center"
                        Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
         </Grid>
@@ -161,18 +190,22 @@
                 <DataTemplate x:DataType="models:ImageInfo">
                     <Grid Padding="8,6" ColumnSpacing="4">
                         <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="1.5*" />
-                            <ColumnDefinition Width="110" />
-                            <ColumnDefinition Width="120" />
+                            <ColumnDefinition Width="1.4*" />
+                            <ColumnDefinition Width="86" />
+                            <ColumnDefinition Width="62" />
+                            <ColumnDefinition Width="100" />
                             <ColumnDefinition Width="*" />
                         </Grid.ColumnDefinitions>
                         <TextBlock Grid.Column="0" Text="{x:Bind Repository}" FontWeight="SemiBold"
                                    TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
                         <TextBlock Grid.Column="1" Text="{x:Bind Tag}" VerticalAlignment="Center"
                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                        <TextBlock Grid.Column="2" Text="{x:Bind Size}" FontSize="12" FontFamily="Consolas"
+                        <TextBlock Grid.Column="2" Text="{x:Bind SourceBadge}" FontSize="11.5" FontWeight="SemiBold"
+                                   VerticalAlignment="Center" ToolTipService.ToolTip="{x:Bind SourceDetail}"
+                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                        <TextBlock Grid.Column="3" Text="{x:Bind Size}" FontSize="12" FontFamily="Consolas"
                                    VerticalAlignment="Center" />
-                        <TextBlock Grid.Column="3" Text="{x:Bind DigestDisplay}" FontSize="12" FontFamily="Consolas"
+                        <TextBlock Grid.Column="4" Text="{x:Bind DigestDisplay}" FontSize="12" FontFamily="Consolas"
                                    TextTrimming="CharacterEllipsis" VerticalAlignment="Center"
                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                     </Grid>

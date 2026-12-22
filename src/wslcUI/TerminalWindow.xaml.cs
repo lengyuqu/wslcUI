@@ -11,7 +11,7 @@ namespace wslcUI;
 
 /// <summary>
 /// Interactive container terminal（R3：XTerm.NET 集成）。
-/// Launches `wslc exec -it &lt;name&gt; /bin/sh` inside a Windows Pseudoconsole
+/// Launches `wslc exec -it &lt;id&gt; /bin/sh` inside a Windows Pseudoconsole
 /// (see Services/ConPty.cs); the byte stream feeds an <see cref="XTerm.Terminal"/>,
 /// rendered cell-by-cell by <see cref="TerminalView"/>.
 /// 架构与选型见 docs/TERMINAL-RENDER-DECISION.md；R1 的 VtStripper+RichTextBlock
@@ -21,16 +21,16 @@ public sealed partial class TerminalWindow : Window
 {
     /// <summary>
     /// 终端打开模式：
-    /// - <see cref="Exec"/>：在容器内启动新进程（`wslc exec -it &lt;name&gt; /bin/sh`）。
+    /// - <see cref="Exec"/>：在容器内启动新进程（`wslc exec -it &lt;id&gt; /bin/sh`）。
     ///   适用于任何可启动容器；与 docker desktop 的「exec」一致。
-    /// - <see cref="Attach"/>：附加到容器内**当前**前台进程（`wslc attach &lt;name&gt;`）。
+    /// - <see cref="Attach"/>：附加到容器内**当前**前台进程（`wslc attach &lt;id&gt;`）。
     ///   仅 Running 容器有意义（容器内必须有前台 stdin/stdout），UI 在按钮处守门。
     /// </summary>
     public enum Mode { Exec, Attach }
 
     /// <summary>
     /// 构造 ConPTY 命令行。抽出来便于单测覆盖两条分支
-    /// （容器名加引号防 CreateProcessW 拆分参数是稳定不变的事实，
+    /// （容器标识加引号防 CreateProcessW 拆分参数是稳定不变的事实，
     /// 但命令拼接本身是会被未来的 wslc flag 改动影响的部分）。
     /// </summary>
     internal static string BuildCommand(string exePath, string container, Mode mode) => mode switch
@@ -40,7 +40,6 @@ public sealed partial class TerminalWindow : Window
     };
 
     private readonly PseudoConsole? _pty;
-    private readonly string _container;
     private readonly XTerm.Terminal? _terminal;
 
     // 等宽字符单元尺寸（一次测量缓存），用于 窗口px → 终端cols/rows 换算。
@@ -57,14 +56,15 @@ public sealed partial class TerminalWindow : Window
     // 关窗标记：PTY 读线程是后台线程，窗口关闭后输出回调仍可能到达。
     private volatile bool _closed;
 
-    public TerminalWindow(string container, Mode mode = Mode.Exec)
+    public TerminalWindow(string containerName, string containerId, Mode mode = Mode.Exec)
     {
+        if (!ContainerIdMatcher.IsUsable(containerId))
+            throw new ArgumentException("缺少可信的容器 ID。", nameof(containerId));
         this.InitializeComponent();
-        _container = container;
         Title = mode switch
         {
-            Mode.Attach => $"附加 — {container}",
-            _ => $"终端 — {container}",
+            Mode.Attach => $"附加 — {containerName}",
+            _ => $"终端 — {containerName}",
         };
         this.AppWindow.Resize(new Windows.Graphics.SizeInt32(900, 560));
         this.Closed += TerminalWindow_Closed;
@@ -72,8 +72,8 @@ public sealed partial class TerminalWindow : Window
         try
         {
             var exe = WslcCli.ExePath;
-            // 容器名加引号：名字含空格时不会被 CreateProcessW 的命令行解析拆开。
-            var cmd = BuildCommand(exe, container, mode);
+            // 名称仅用于展示；进程目标必须是等待预检前捕获的 ID。
+            var cmd = BuildCommand(exe, containerId, mode);
             _pty = new PseudoConsole(cmd, 100, 30);
 
             _terminal = new XTerm.Terminal(new XTerm.Options.TerminalOptions
@@ -129,7 +129,7 @@ public sealed partial class TerminalWindow : Window
             InputBox.Visibility = Visibility.Visible;
             InputBox.PlaceholderText = mode == Mode.Attach
                 ? $"无法附加到容器: {ex.Message} — 容器内可能有前台 stdin/stdout 进程才能 attach。"
-                : $"无法启动终端: {ex.Message} — 请确认容器 {container} 正在运行 (wslc start {container})。";
+                : $"无法启动终端: {ex.Message} — 请确认容器 {containerName} 正在运行。";
         }
 
         // 判据是「Terminal 装配完成」而不是「PTY 建好了」：异常若发生在 _pty 创建之后

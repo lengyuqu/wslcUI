@@ -186,6 +186,10 @@
                         <TextBlock Text="读取中…"
                                    FontSize="12" Foreground="{ThemeResource TextFillColorTertiaryBrush}"
                                    Visibility="{x:Bind ViewModel.SelectedContainer.IsMountLoading, Mode=OneWay}" />
+                        <StackPanel Spacing="6" Visibility="{x:Bind ViewModel.SelectedContainer.MountsFailed, Mode=OneWay}">
+                            <TextBlock Text="挂载信息读取失败，卷关联可能不完整。" FontSize="12" TextWrapping="Wrap" />
+                            <Button Content="重试" Command="{x:Bind ViewModel.RetryContainerMountsCommand}" HorizontalAlignment="Left" />
+                        </StackPanel>
                         <!-- 已查无挂载 -->
                         <TextBlock Text="未挂载任何数据卷 / 目录。"
                                    FontSize="12" TextWrapping="Wrap"
@@ -221,13 +225,13 @@
                                 </Grid.ColumnDefinitions>
                                 <Button Grid.Column="0" Content="启动" HorizontalAlignment="Stretch"
                                         Command="{x:Bind ViewModel.StartCommand}"
-                                        IsEnabled="{x:Bind ViewModel.CanActOnContainer, Mode=OneWay}" />
+                                        IsEnabled="{x:Bind ViewModel.CanStartContainer, Mode=OneWay}" />
                                 <Button Grid.Column="1" Content="重启" HorizontalAlignment="Stretch"
                                         Command="{x:Bind ViewModel.RestartCommand}"
                                         IsEnabled="{x:Bind ViewModel.CanActOnContainer, Mode=OneWay}" />
                                 <Button Grid.Column="2" Content="停止" HorizontalAlignment="Stretch"
                                         Command="{x:Bind ViewModel.StopCommand}"
-                                        IsEnabled="{x:Bind ViewModel.CanActOnContainer, Mode=OneWay}" />
+                                        IsEnabled="{x:Bind ViewModel.CanStopContainer, Mode=OneWay}" />
                             </Grid>
                             <Grid ColumnSpacing="6">
                                 <Grid.ColumnDefinitions>
@@ -239,7 +243,7 @@
                                         IsEnabled="{x:Bind ViewModel.CanActOnContainer, Mode=OneWay}" />
                                 <Button Grid.Column="1" Content="打开终端" HorizontalAlignment="Stretch"
                                         Click="OpenTerminal_Click"
-                                        IsEnabled="{x:Bind ViewModel.CanActOnContainer, Mode=OneWay}" />
+                                        IsEnabled="{x:Bind ViewModel.CanAttachContainer, Mode=OneWay}" />
                             </Grid>
                             <Button Content="附加到容器"
                                     HorizontalAlignment="Stretch"
@@ -280,6 +284,24 @@
                                     <ColumnDefinition Width="Auto" />
                                     <ColumnDefinition Width="*" />
                                 </Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" Text="来源" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                <TextBlock Grid.Column="1" HorizontalAlignment="Right" TextWrapping="Wrap"
+                                           Text="{x:Bind ViewModel.ImagesPage.SelectedItem.SourceLabel, Mode=OneWay}" />
+                            </Grid>
+                            <Grid Style="{StaticResource KvRowStyle}">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" Text="所属会话" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                <TextBlock Grid.Column="1" HorizontalAlignment="Right" TextWrapping="Wrap"
+                                           Text="{x:Bind ViewModel.ImagesPage.SelectedItem.Session, Mode=OneWay}" />
+                            </Grid>
+                            <Grid Style="{StaticResource KvRowStyle}">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
                                 <TextBlock Grid.Column="0" Text="仓库" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                                 <TextBlock Grid.Column="1" HorizontalAlignment="Right"
                                            Text="{x:Bind ViewModel.ImagesPage.SelectedItem.Repository, Mode=OneWay}" />
@@ -308,8 +330,9 @@
                                     <ColumnDefinition Width="*" />
                                 </Grid.ColumnDefinitions>
                                 <TextBlock Grid.Column="0" Text="摘要" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                                <TextBlock Grid.Column="1" HorizontalAlignment="Right" FontFamily="Consolas" FontSize="12" TextTrimming="CharacterEllipsis"
-                                           Text="{x:Bind ViewModel.ImagesPage.SelectedItem.DigestDisplay, Mode=OneWay}" />
+                                <TextBlock Grid.Column="1" HorizontalAlignment="Right" FontFamily="Consolas" FontSize="11"
+                                           TextWrapping="Wrap" TextAlignment="Right"
+                                           Text="{x:Bind ViewModel.ImagesPage.SelectedItem.DigestFullDisplay, Mode=OneWay}" />
                             </Grid>
                             <Grid Style="{StaticResource KvRowStyle}">
                                 <Grid.ColumnDefinitions>
@@ -317,10 +340,32 @@
                                     <ColumnDefinition Width="*" />
                                 </Grid.ColumnDefinitions>
                                 <TextBlock Grid.Column="0" Text="镜像 ID" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                                <TextBlock Grid.Column="1" HorizontalAlignment="Right" FontFamily="Consolas" FontSize="12"
-                                           Text="{x:Bind ViewModel.ImagesPage.SelectedItem.Id, Mode=OneWay}" />
+                                <TextBlock Grid.Column="1" HorizontalAlignment="Right" FontFamily="Consolas" FontSize="11"
+                                           TextWrapping="Wrap" TextAlignment="Right"
+                                           Text="{x:Bind ViewModel.ImagesPage.SelectedItem.IdDisplay, Mode=OneWay}" />
+                            </Grid>
+                            <Grid Style="{StaticResource KvRowStyle}">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" Text="可创建容器" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                <TextBlock Grid.Column="1" HorizontalAlignment="Right" TextWrapping="Wrap" TextAlignment="Right"
+                                           Text="{x:Bind ViewModel.ImagesPage.SelectedItem.RunnableDisplay, Mode=OneWay}" />
                             </Grid>
                         </StackPanel>
+                        <TextBlock Text="{x:Bind ViewModel.ImagesPage.SelectedRunReason, Mode=OneWay}"
+                                   FontSize="12" TextWrapping="Wrap"
+                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                   Visibility="{x:Bind conv:BoolConverters.TextToVisibility(ViewModel.ImagesPage.SelectedRunReason), Mode=OneWay}" />
+                        <Button Content="运行此镜像" HorizontalAlignment="Stretch"
+                                Click="RunSelectedImage_Click"
+                                IsEnabled="{x:Bind ViewModel.ImagesPage.CanRunSelected, Mode=OneWay}"
+                                ToolTipService.ToolTip="{x:Bind ViewModel.ImagesPage.SelectedRunReason, Mode=OneWay}" />
+                        <Button Content="在默认会话重新拉取" HorizontalAlignment="Stretch"
+                                Command="{x:Bind ViewModel.ImagesPage.PullToDefaultSessionCommand}"
+                                Visibility="{x:Bind conv:BoolConverters.ToVisibility(ViewModel.ImagesPage.CanPullToDefaultSession), Mode=OneWay}"
+                                ToolTipService.ToolTip="SDK 独有镜像需要重新下载到 CLI 默认会话，可能占用额外磁盘空间" />
                         <Button Content="删除镜像" HorizontalAlignment="Stretch" Margin="0,12,0,0"
                                 Command="{x:Bind ViewModel.ImagesPage.DeleteImageCommand}"
                                 IsEnabled="{x:Bind ViewModel.ImagesPage.CanAct, Mode=OneWay}"
@@ -471,7 +516,7 @@
                                     Background="{ThemeResource LogPaneBg}"
                                     BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
                                 <Polyline Margin="0,4" VerticalAlignment="Center"
-                                          Points="{x:Bind ViewModel.Sampling.CpuSparkPoints, Mode=OneWay}"
+                                          Points="{x:Bind conv:SparklineConverters.ToPoints(ViewModel.Sampling.CpuSparkPoints), Mode=OneWay}"
                                           Stroke="{ThemeResource AccentFillColorDefaultBrush}"
                                           StrokeThickness="1.5" />
                             </Border>
@@ -482,7 +527,7 @@
                                     Background="{ThemeResource LogPaneBg}"
                                     BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
                                 <Polyline Margin="0,4" VerticalAlignment="Center"
-                                          Points="{x:Bind ViewModel.Sampling.MemSparkPoints, Mode=OneWay}"
+                                          Points="{x:Bind conv:SparklineConverters.ToPoints(ViewModel.Sampling.MemSparkPoints), Mode=OneWay}"
                                           Stroke="{ThemeResource SystemFillColorSuccessBrush}"
                                           StrokeThickness="1.5" />
                             </Border>
@@ -549,7 +594,7 @@
                             </Grid>
                         </StackPanel>
                         <Button Content="去容器页看该容器" HorizontalAlignment="Stretch" Margin="0,12,0,0"
-                                Command="{x:Bind ViewModel.NavigateCommand}" CommandParameter="Containers" />
+                                Click="NavigateToStatsContainer_Click" />
                     </StackPanel>
                     <StackPanel Padding="16,14" Spacing="8"
                                 Visibility="{x:Bind conv:BoolConverters.InvertToVisibility(ViewModel.StatsPage.HasSelected), Mode=OneWay}">

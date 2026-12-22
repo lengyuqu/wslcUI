@@ -10,6 +10,7 @@
 //   dotnet run --project tools/wslcUI.Verify -p:Platform=x64 -c Debug
 // 可选参数：
 //   --skip-pty          跳过 ConPTY 项（V5-V7）
+//   --read-only         不运行会修改资源或读取指定容器日志的 V3/V4/V13（结果记 NA）
 //   --sdk-cancel        追加 V10：SDK RunAndCaptureAsync 取消路径探针（需网络拉 alpine）
 //   --container <名>    追加针对指定容器的非破坏性生命周期验证（V9）
 //
@@ -35,16 +36,29 @@ internal static class Program
     {
         Console.OutputEncoding = Encoding.UTF8;
         var skipPty = args.Contains("--skip-pty");
+        var readOnly = args.Contains("--read-only");
         var sdkCancel = args.Contains("--sdk-cancel");
         var container = ArgValue(args, "--container");
+
+        if (readOnly && (sdkCancel || container is not null))
+        {
+            Console.Error.WriteLine("--read-only 不能与 --sdk-cancel 或 --container 同时使用。");
+            return 2;
+        }
 
         Console.WriteLine("wslcUI 真机验证 — " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
         Console.WriteLine(new string('=', 78));
 
         await V1_ExeAndVersion();
         await V2_TableParsers();
-        await V3_ListFailureSurfaced();
-        await V4_ArgumentIntegrity();
+        if (readOnly)
+            Record("V3 失败上浮（rm 不存在容器）", false, "只读模式：不执行容器删除", na: true);
+        else
+            await V3_ListFailureSurfaced();
+        if (readOnly)
+            Record("V4 参数整体性（含空格名）", false, "只读模式：不读取指定容器日志", na: true);
+        else
+            await V4_ArgumentIntegrity();
         if (!skipPty)
         {
             ConPtySystemPrecheck();
@@ -59,14 +73,17 @@ internal static class Program
             await V10_SdkCancelPath();
         await V11_EndpointParsing();
         await V12_EventsAndSystemInfo();
-        await V13_ImageOutbound();
+        if (readOnly)
+            Record("V13 镜像出向（tag/save/load）", false, "只读模式：不修改镜像", na: true);
+        else
+            await V13_ImageOutbound();
 
         Console.WriteLine(new string('=', 78));
         Console.WriteLine("汇总：");
         foreach (var (name, pass, na, _) in Results)
             Console.WriteLine($"  [{(na ? " NA " : pass ? "PASS" : "FAIL")}] {name}");
         var fail = Results.Count(r => !r.Pass && !r.Na);
-        Console.WriteLine($"\n{Results.Count(r => r.Pass)} 通过 / {fail} 失败 / {Results.Count(r => r.Na)} 跳过");
+        Console.WriteLine($"\n{Results.Count(r => r.Pass && !r.Na)} 通过 / {fail} 失败 / {Results.Count(r => r.Na)} 跳过");
         return fail == 0 ? 0 : 1;
     }
 
@@ -99,6 +116,12 @@ internal static class Program
         await VerifyTable("V2.2 images   编码+解析",
             "images", new[] { "存储库", "REPOSITORY" },
             async ct => (await WslcCli.ListImagesAsync(ct)).Count,
+            expectHeaderOnlyWhenEmpty: false);
+        // Mutations use the stricter parser; exercise it against the same
+        // read-only output, not just the permissive display parser above.
+        await VerifyTable("V2.2b images  严格引用解析",
+            "images", new[] { "存储库", "REPOSITORY" },
+            async ct => (await WslcCli.ListImageReferencesStrictAsync(ct)).Count,
             expectHeaderOnlyWhenEmpty: false);
         await VerifyTable("V2.3 network ls 编码+解析",
             "network ls", new[] { "网络 ID", "NETWORK ID" },

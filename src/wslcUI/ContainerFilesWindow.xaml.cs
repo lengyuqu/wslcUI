@@ -33,18 +33,18 @@ public sealed partial class ContainerFilesWindow : Window
 {
     public ContainerFilesViewModel ViewModel { get; }
 
-    public ContainerFilesWindow(string container)
+    internal ContainerFilesWindow(ContainerIdentityLease identity)
     {
-        this.InitializeComponent();
-        Title = $"文件 — {container}";
-        this.AppWindow.Resize(new Windows.Graphics.SizeInt32(900, 620));
-
+        // x:Bind 可在 InitializeComponent 内首次求值。
         ViewModel = new ContainerFilesViewModel(
-            App.Services.GetRequiredService<IWslcClient>(), container)
+            App.Services.GetRequiredService<IWslcClient>(), identity)
         {
             // 用本窗口自己的 XamlRoot 弹确认框（DialogService 会挂到主窗口上）
             ConfirmAsync = ConfirmAsync,
         };
+        this.InitializeComponent();
+        Title = $"文件 — {identity.Name}";
+        this.AppWindow.Resize(new Windows.Graphics.SizeInt32(900, 620));
 
         // Window 没有 Loaded 事件，用 Activated（并在首次触发后解绑）
         this.Activated += ContainerFilesWindow_Activated;
@@ -104,6 +104,7 @@ public sealed partial class ContainerFilesWindow : Window
         // 上传不是 RelayCommand（要等文件选择器），必须自己防重入：
         // 第二次点击会 BeginOp 取消第一次，留下半批文件和一条“已取消”错误。
         if (ViewModel.IsBusy) return;
+        var targetDir = ViewModel.CurrentPath;
 
         var picker = new FileOpenPicker();
         InitializeWithWindow.Initialize(picker, Hwnd);
@@ -113,7 +114,7 @@ public sealed partial class ContainerFilesWindow : Window
 
         var files = await picker.PickMultipleFilesAsync();
         if (files is null || files.Count == 0) return;
-        await ViewModel.UploadAsync(files.Select(f => f.Path).ToList());
+        await ViewModel.UploadAsync(files.Select(f => f.Path).ToList(), targetDir);
     }
 
     /// <summary>
@@ -122,7 +123,10 @@ public sealed partial class ContainerFilesWindow : Window
     /// </summary>
     private async void Download_Click(object sender, RoutedEventArgs e)
     {
-        if (ViewModel.SelectedEntry is not { } entry) return;
+        if (ViewModel.IsBusy || ViewModel.SelectedEntry is not { } entry) return;
+        var sourceDir = ViewModel.CurrentPath;
+        var entryName = entry.Name;
+        var entryKind = entry.Kind;
 
         if (entry.IsDirectory)
         {
@@ -131,17 +135,17 @@ public sealed partial class ContainerFilesWindow : Window
             folderPicker.FileTypeFilter.Add("*");
             var folder = await folderPicker.PickSingleFolderAsync();
             if (folder is null) return;
-            await ViewModel.DownloadAsync(entry, System.IO.Path.Combine(folder.Path, entry.Name));
+            await ViewModel.DownloadAsync(entry, System.IO.Path.Combine(folder.Path, entryName), sourceDir, entryName, entryKind);
             return;
         }
 
         var savePicker = new FileSavePicker();
         InitializeWithWindow.Initialize(savePicker, Hwnd);
         savePicker.SuggestedStartLocation = PickerLocationId.Downloads;
-        savePicker.SuggestedFileName = entry.Name;
+        savePicker.SuggestedFileName = entryName;
         savePicker.FileTypeChoices.Add("所有文件", new List<string> { "." });
         var file = await savePicker.PickSaveFileAsync();
         if (file is null) return;
-        await ViewModel.DownloadAsync(entry, file.Path);
+        await ViewModel.DownloadAsync(entry, file.Path, sourceDir, entryName, entryKind);
     }
 }

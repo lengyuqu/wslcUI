@@ -1,4 +1,5 @@
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using wslcUI.ViewModels;
 
@@ -18,5 +19,11 @@ public sealed partial class BuildView : UserControl
         // InitializeComponent 内部，晚赋值会直接 NRE。
         ViewModel = App.Services.GetRequiredService<MainViewModel>();
         InitializeComponent();
+    }
+
+    private void RunBuiltImage_Click(object sender, RoutedEventArgs e)
+    {
+        if (!ViewModel.Build.CanRunBuiltImage || ViewModel.Build.BuiltImage is not { } image) return;
+        ContainerCreateWindow.Show(ViewModel, image);
     }
 }

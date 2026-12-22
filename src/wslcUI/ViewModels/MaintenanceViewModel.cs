@@ -53,9 +53,23 @@ public sealed partial class MaintenanceViewModel : ObservableObject
     [ObservableProperty] public partial bool CanPrune { get; set; } = true;
 
     /// <summary>清理进行中（替代壳的全局 IsBusy 做本地按钮守门）。</summary>
-    [ObservableProperty] public partial bool IsPruning { get; set; }
+    // Cleanup needs direct access to the field when PropertyChanging throws.
+    private bool _isPruning;
+    public bool IsPruning
+    {
+        get => _isPruning;
+        set
+        {
+            if (_isPruning == value) return;
+            OnPropertyChanging();
+            _isPruning = value;
+            CanPrune = !_globalBusy && !value;
+            OnPropertyChanged();
+        }
+    }
 
-    private CancellationTokenSource? _cts;
+    // 在属性变化与 BusyChanged 事件之前置位，阻止同步事件回调中的重入。
+    private bool _operationInProgress;
 
     // 壳的全局忙碌（主刷新、其它页的长操作）。prune 与它们不能并发 ——
     // 两个进程同时动引擎状态时，后完成的那次会覆盖前者刚刷新的列表。
@@ -67,8 +81,6 @@ public sealed partial class MaintenanceViewModel : ObservableObject
         _client = client;
         _dialogs = dialogs;
     }
-
-    partial void OnIsPruningChanged(bool value) => CanPrune = !_globalBusy && !value;
 
     /// <summary>由壳同步全局忙碌状态（见 <c>MainViewModel.OnIsBusyChanged</c>）。</summary>
     public void SetGlobalBusy(bool busy)
@@ -110,6 +122,19 @@ public sealed partial class MaintenanceViewModel : ObservableObject
         HasCleanupOutput = true;
     }
 
+    private void EndOperation(System.Runtime.ExceptionServices.ExceptionDispatchInfo? pending)
+    {
+        var failures = new OperationPageFailures(pending);
+        failures.Try(() => IsPruning = false);
+        var forced = _isPruning;
+        _isPruning = false;
+        if (forced) failures.Try(() => OnPropertyChanged(nameof(IsPruning)));
+        failures.Try(() => BusyEventNotifier.Publish(this, BusyChanged, false));
+        failures.Try(() => CanPrune = !_globalBusy && !IsPruning);
+        _operationInProgress = false;
+        failures.ThrowIfAny();
+    }
+
     private async Task RunPruneAsync(
         string label,
         string confirmTitle,
@@ -117,34 +142,80 @@ public sealed partial class MaintenanceViewModel : ObservableObject
         Func<CancellationToken, Task<string>> op,
         Func<Task>? refresh)
     {
-        if (_dialogs is not null && !await _dialogs.ConfirmAsync(confirmTitle, confirmMessage))
-            return;
-
-        _cts?.Cancel();
-        _cts = new CancellationTokenSource();
-        var ct = _cts.Token;
-
-        IsPruning = true;
-        BusyChanged?.Invoke(this, true);
-        StatusRequested?.Invoke(this, $"清理{label}…");
+        if (_globalBusy || _res.IsBusy || IsPruning || _operationInProgress) return;
+        _operationInProgress = true;
+        var reporting = false;
+        System.Runtime.ExceptionServices.ExceptionDispatchInfo? pending = null;
         try
         {
-            var output = await op(ct);
-            var body = string.IsNullOrWhiteSpace(output) ? "（无输出）" : output.TrimEnd();
-            AppendCleanupOutput($"[{DateTime.Now:HH:mm:ss}] 清理{label}\n{body}\n");
-            if (refresh is not null) await refresh();
-            Recompute();
-            StatusRequested?.Invoke(this, $"已清理{label}");
-            Succeeded?.Invoke(this, EventArgs.Empty);
+            // 对话框期间也必须占有全局忙碌；事件和 await 续体留在 UI 上下文。
+            BusyChanged?.Invoke(this, true);
+            IsPruning = true;
+            if (_dialogs is not null && !await _dialogs.ConfirmAsync(confirmTitle, confirmMessage))
+                return;
+
+            StatusRequested?.Invoke(this, $"清理{label}…");
+            // 状态通知本身也可能同步重入，实际启动前最后一次检查本页状态。
+            if (!IsPruning)
+            {
+                StatusRequested?.Invoke(this, "清理状态已变化，请重新确认。");
+                return;
+            }
+
+            using var cts = new CancellationTokenSource();
+            string? output = null;
+            Exception? operationError = null;
+            try { output = await op(cts.Token); }
+            catch (Exception ex) { operationError = ex; }
+
+            Exception? outputError = null;
+            if (operationError is null)
+            {
+                try
+                {
+                    var body = string.IsNullOrWhiteSpace(output) ? "（无输出）" : output.TrimEnd();
+                    AppendCleanupOutput($"[{DateTime.Now:HH:mm:ss}] 清理{label}\n{body}\n");
+                }
+                catch (Exception ex) { outputError = ex; }
+            }
+
+            // prune can mutate some resources before throwing; always reconcile
+            // after the backend is entered, even if output observers fail.
+            var refreshErrors = new List<Exception>();
+            try { if (refresh is not null) await refresh(); }
+            catch (Exception ex) { refreshErrors.Add(ex); }
+            try { Recompute(); }
+            catch (Exception ex) { refreshErrors.Add(ex); }
+
+            reporting = true;
+            var reports = new OperationPageFailures(null);
+            if (operationError is not null)
+                reports.Try(() => ErrorRaised?.Invoke(this, operationError));
+            if (outputError is not null)
+                reports.Try(() => ErrorRaised?.Invoke(this, new InvalidOperationException($"已清理{label}，但更新输出失败。", outputError)));
+            if (refreshErrors.Count > 0)
+            {
+                Exception cause = refreshErrors.Count == 1 ? refreshErrors[0] : new AggregateException(refreshErrors);
+                var prefix = operationError is null ? $"已清理{label}" : $"清理{label}可能部分完成";
+                reports.Try(() => ErrorRaised?.Invoke(this, new InvalidOperationException($"{prefix}，但刷新数据失败，请手动刷新。", cause)));
+                reports.Try(() => StatusRequested?.Invoke(this, $"{prefix}，刷新失败"));
+            }
+            else if (operationError is null && outputError is null)
+            {
+                reports.Try(() => StatusRequested?.Invoke(this, $"已清理{label}"));
+                reports.Try(() => Succeeded?.Invoke(this, EventArgs.Empty));
+            }
+            reports.ThrowIfAny();
         }
         catch (Exception ex)
         {
-            ErrorRaised?.Invoke(this, ex);
+            if (reporting) { pending = System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex); throw; }
+            try { ErrorRaised?.Invoke(this, ex); }
+            catch (Exception reportError) { pending = System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(reportError); throw; }
         }
         finally
         {
-            IsPruning = false;
-            BusyChanged?.Invoke(this, false);
+            EndOperation(pending);
         }
     }
 

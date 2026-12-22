@@ -1,5 +1,8 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
+using System.Security.Cryptography;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using wslcUI.Models;
@@ -7,126 +10,402 @@ using wslcUI.Models;
 namespace wslcUI.Services;
 
 /// <summary>
-/// In-memory backend for UI development without WSL installed. Swap it in
-/// App.xaml.cs to design the XAML/ViewModel flow offline.
+/// In-memory backend for UI development without WSL installed. The resource store is
+/// instance-scoped and mutable across refreshes, so create/run/start/stop/delete flows
+/// behave like a small session instead of returning a fixed snapshot every time.
 /// </summary>
-public sealed class FakeWslcClient : IWslcClient
+public sealed class FakeWslcClient : IWslcClient, IImageSourceAwareClient
 {
+    private const string WebContainerId = "0f1e2d3c4b5a6789abcdef0123456789abcdef0123456789abcdef0123456789";
+    private const string DbContainerId = "1a2b3c4d5e6f7890abcdef0123456789abcdef0123456789abcdef0123456789";
+    private const string WebImageId = "e9567a94eddcc1f293d083044d4c988b853fe17c2a462f343704bcb1ea01c9a6";
+    private const string WebImageDigest = "sha256:abe47724e466aeab9a345d8e46a221c2fa8953c7848bb4a3bd9976a7199f8cf2";
+    private const string AlpineImageId = "d529dd0c6e5597ac7e4a3e2dea65c3fcc6173f4cae713c409265c1dd9914a11b";
+    private const string AlpineImageDigest = "sha256:28bd5fe8b56d1bd048e5babf5b10710ebe0bae67db86916198a6eec434943f8b";
+    private const string SdkImageId = "5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d";
+    private const string SdkImageDigest = "sha256:5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d";
+
+    private readonly object _gate = new();
+    private readonly List<ContainerInfo> _containers;
+    private readonly List<ImageInfo> _images;
+    private readonly List<NetworkInfo> _networks;
+    private readonly List<VolumeInfo> _volumes;
+    private readonly List<StatInfo> _stats = new();
+    private readonly Dictionary<string, List<ContainerMount>> _mounts = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, string> _logs = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, HashSet<int>> _containerHostPorts = new(StringComparer.OrdinalIgnoreCase);
+    private int _createCalls;
+
+    public FakeWslcClient()
+    {
+        _containers = new List<ContainerInfo>
+        {
+            new() { Id = WebContainerId, Name = "web", Image = "nginx:latest", Status = "Running" },
+            new() { Id = DbContainerId, Name = "db", Image = "redis:latest", Status = "Stopped" },
+        };
+        _mounts["web"] = new List<ContainerMount>
+        {
+            new() { Name = "web-data", Destination = "/usr/share/nginx/html", Source = "web-data", Type = "volume", ReadWrite = true },
+        };
+        _mounts["db"] = new List<ContainerMount>
+        {
+            new() { Name = "redis-data", Destination = "/data", Source = "redis-data", Type = "volume", ReadWrite = true },
+            new() { Name = "", Destination = "/etc/redis/conf.d", Source = "/Users/me/cfg/redis", Type = "bind", ReadWrite = false },
+        };
+        foreach (var container in _containers)
+        {
+            var mounts = _mounts[container.Name];
+            container.Mounts = mounts;
+            container.MountsLoaded = true;
+        }
+        _images = new List<ImageInfo>
+        {
+            new()
+            {
+                Repository = "nginx", Tag = "latest", Id = WebImageId, Digest = WebImageDigest,
+                Size = "162 MB", SourceKind = ImageSourceKind.CliDefaultSession, Session = "default",
+            },
+            new()
+            {
+                Repository = "alpine", Tag = "latest", Id = AlpineImageId, Digest = AlpineImageDigest,
+                Size = "8.42 MB", SourceKind = ImageSourceKind.CliDefaultSession, Session = "default",
+            },
+            new()
+            {
+                Repository = "legacy-sdk", Tag = "dev", Id = SdkImageId, Digest = SdkImageDigest,
+                Size = "42 MB", SourceKind = ImageSourceKind.SdkSession, Session = "wslcUI",
+            },
+        };
+        _networks = new List<NetworkInfo>
+        {
+            new() { Name = "bridge", Driver = "bridge", Scope = "local" },
+            new() { Name = "wslcUI-net", Driver = "bridge", Scope = "local" },
+        };
+        _volumes = new List<VolumeInfo>
+        {
+            new() { Name = "data-vol", Driver = "guest" },
+            new() { Name = "cache-vol", Driver = "vhd" },
+        };
+        foreach (var container in _containers) AddOrUpdateStatLocked(container);
+        // Fake 隔离 GUI 验收钩子：仅影响内存 Fake，不连接真实后端。
+        if (string.Equals(Environment.GetEnvironmentVariable("WSLCUI_FAKE_FAIL_NEXT_CREATE"), "1",
+                StringComparison.OrdinalIgnoreCase))
+            NextCreateError = new InvalidOperationException("模拟创建失败（Fake 验收）");
+        if (int.TryParse(Environment.GetEnvironmentVariable("WSLCUI_FAKE_CREATE_DELAY_MS"),
+                out var delayMs) && delayMs > 0)
+            CreateDelay = TimeSpan.FromMilliseconds(delayMs);
+        if (string.Equals(Environment.GetEnvironmentVariable("WSLCUI_FAKE_CREATE_SURVIVES_CANCEL"), "1",
+                StringComparison.OrdinalIgnoreCase))
+            CreateSurvivesCancellation = true;
+        if (string.Equals(Environment.GetEnvironmentVariable("WSLCUI_FAKE_EMPTY"), "1",
+                StringComparison.OrdinalIgnoreCase))
+        {
+            _containers.Clear();
+            _stats.Clear();
+            _mounts.Clear();
+            _logs.Clear();
+            _containerHostPorts.Clear();
+        }
+    }
+
+    // ---- deterministic fault/latency hooks for view-model tests ----
+    public TimeSpan CreateDelay { get; set; }
+    public TaskCompletionSource<bool>? CreateGate { get; set; }
+    public bool CreateSurvivesCancellation { get; set; }
+    public Exception? NextCreateError { get; set; }
+    public bool FailNextStart { get; set; }
+    public bool ExitImmediatelyAfterStart { get; set; }
+    public int CreateCalls => Volatile.Read(ref _createCalls);
+    public HashSet<int> OccupiedHostPorts { get; } = new();
+    public List<ImageSourceWarning> ImageSourceWarnings { get; } = new();
+
+    private ContainerInfo? FindContainerLocked(string? reference)
+    {
+        var value = (reference ?? "").Trim();
+        if (value.Length == 0) return null;
+        var byName = _containers.FirstOrDefault(c => string.Equals(c.Name, value, StringComparison.OrdinalIgnoreCase));
+        if (byName is not null) return byName;
+        if (value.Length >= 12)
+        {
+            var byId = _containers.Where(c =>
+                c.Id.StartsWith(value, StringComparison.OrdinalIgnoreCase)).Take(2).ToList();
+            if (byId.Count == 1) return byId[0];
+        }
+        return null;
+    }
+
+    private string ResolveContainerName(string reference) => FindContainerLocked(reference)?.Name ?? reference;
+
     public Task<bool> IsReadyAsync(CancellationToken ct = default) => Task.FromResult(true);
 
-    public Task<IReadOnlyList<ContainerInfo>> ListContainersAsync(CancellationToken ct = default) =>
-        Task.FromResult<IReadOnlyList<ContainerInfo>>(new List<ContainerInfo>
-        {
-            new() { Name = "web", Image = "nginx:latest", Status = "Running" },
-            new() { Name = "db", Image = "redis:latest", Status = "Stopped" },
-        });
+    public Task<IReadOnlyList<ContainerInfo>> ListContainersAsync(CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        lock (_gate) return Task.FromResult<IReadOnlyList<ContainerInfo>>(_containers.ToList());
+    }
 
     public Task<IReadOnlyList<ImageInfo>> ListImagesAsync(CancellationToken ct = default) =>
-        Task.FromResult<IReadOnlyList<ImageInfo>>(new List<ImageInfo>
-        {
-            new() { Repository = "nginx", Tag = "latest", Size = "187 MB" },
-            new() { Repository = "alpine", Tag = "latest", Size = "7.3 MB" },
-        });
+        ListImagesDetailedAsync(ct).ContinueWith(t => t.Result.Images, ct,
+            TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
 
-    public Task PullImageAsync(
+    public Task<ImageListResult> ListImagesDetailedAsync(CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        lock (_gate)
+        {
+            return Task.FromResult(new ImageListResult
+            {
+                Images = _images.ToList(),
+                Warnings = ImageSourceWarnings.ToList(),
+            });
+        }
+    }
+
+    public async Task PullImageAsync(
         string reference,
         IProgress<(string Status, long Current, long Total)>? progress = null,
         CancellationToken ct = default)
     {
-        progress?.Report((reference, 100, 100));
-        return Task.CompletedTask;
+        if (string.IsNullOrWhiteSpace(reference)) throw new ArgumentException("镜像引用不能为空。", nameof(reference));
+        ct.ThrowIfCancellationRequested();
+        progress?.Report(("正在拉取", 0, 0));
+        await Task.Yield();
+        ct.ThrowIfCancellationRequested();
+        var referenceTrim = reference.Trim();
+        lock (_gate)
+        {
+            if (!_images.Any(i => i.SourceKind == ImageSourceKind.CliDefaultSession &&
+                                  string.Equals(i.Reference, referenceTrim, StringComparison.OrdinalIgnoreCase)))
+            {
+                _images.Add(CreateImageLocked(referenceTrim, ImageSourceKind.CliDefaultSession, "default"));
+            }
+        }
+        progress?.Report(("拉取完成", 1, 1));
+    }
+
+    private static ImageInfo CreateImageLocked(string reference, ImageSourceKind source, string session)
+    {
+        var (repo, tag) = ImageIdentity.SplitReference(reference);
+        var hex = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
+            $"{source}|{session}|{repo}:{tag}"))).ToLowerInvariant();
+        return new ImageInfo
+        {
+            Repository = repo,
+            Tag = tag,
+            Id = hex,
+            Digest = "sha256:" + Convert.ToHexString(SHA256.HashData(
+                Encoding.UTF8.GetBytes($"digest|{source}|{repo}:{tag}"))).ToLowerInvariant(),
+            Size = "12 MB",
+            SourceKind = source,
+            Session = session,
+        };
     }
 
     public Task<string> RunAndCaptureAsync(string image, string[] command, CancellationToken ct = default) =>
         Task.FromResult($"fake output from {image}: {string.Join(' ', command)}");
 
-    public Task StartAsync(string name, CancellationToken ct = default) => Task.CompletedTask;
+    public Task StartAsync(string name, CancellationToken ct = default) => MutateContainerAsync(name, c =>
+    {
+        c.Status = "Running";
+        c.Ports = _containerHostPorts.TryGetValue(c.Id, out var ports) && ports.Count > 0
+            ? string.Join(", ", ports.Select(p => $"127.0.0.1:{p}->80/tcp"))
+            : "—";
+    }, ct);
 
-    public Task StopAsync(string name, CancellationToken ct = default) => Task.CompletedTask;
+    public Task StopAsync(string name, CancellationToken ct = default) => MutateContainerAsync(name, c =>
+    {
+        c.Status = "Exited (0) just now";
+        c.Ports = "—";
+    }, ct);
 
-    public Task RestartAsync(string name, CancellationToken ct = default) => Task.CompletedTask;
+    public Task RestartAsync(string name, CancellationToken ct = default) => MutateContainerAsync(name, c =>
+    {
+        c.Status = "Running";
+    }, ct);
 
-    public Task DeleteContainerAsync(string name, CancellationToken ct = default) =>
-        Task.CompletedTask;
+    private Task MutateContainerAsync(string reference, Action<ContainerInfo> mutate, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        lock (_gate)
+        {
+            var target = FindContainerLocked(reference);
+            if (target is not null) mutate(target);
+        }
+        return Task.CompletedTask;
+    }
 
-    public Task DeleteImageAsync(string reference, CancellationToken ct = default) =>
-        Task.CompletedTask;
+    public Task DeleteContainerAsync(string name, CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        lock (_gate)
+        {
+            var target = FindContainerLocked(name);
+            if (target is null) return Task.CompletedTask;
+            _containers.Remove(target);
+            _mounts.Remove(target.Name);
+            _logs.Remove(target.Name);
+            _stats.RemoveAll(s => string.Equals(s.ContainerId, target.Id, StringComparison.OrdinalIgnoreCase) ||
+                                  string.Equals(s.Container, target.Name, StringComparison.Ordinal));
+            _containerHostPorts.Remove(target.Id);
+        }
+        return Task.CompletedTask;
+    }
+
+    public Task DeleteImageAsync(string reference, CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        lock (_gate)
+        {
+            var target = _images.FirstOrDefault(i =>
+                string.Equals(i.Reference, reference, StringComparison.Ordinal));
+            if (target is not null) _images.Remove(target);
+        }
+        return Task.CompletedTask;
+    }
+
+    public Task DeleteImageAsync(ImageInfo image, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(image);
+        ct.ThrowIfCancellationRequested();
+        lock (_gate)
+        {
+            var target = _images.FirstOrDefault(i =>
+                i.SourceKind == image.SourceKind &&
+                i.Identity.MatchesStrict(image));
+            if (target is null)
+                throw new InvalidOperationException("镜像身份已变化或不存在，已拒绝删除。");
+            _images.Remove(target);
+        }
+        return Task.CompletedTask;
+    }
 
     public Task BuildImageAsync(
         string contextDir, string tag, IProgress<string>? progress = null, CancellationToken ct = default)
     {
+        ct.ThrowIfCancellationRequested();
         progress?.Report($"[fake] 从 {contextDir} 构建镜像 {tag} …");
         progress?.Report("[fake] STEP 1/5 : 解析 Dockerfile");
         progress?.Report("[fake] STEP 3/5 : 拉取基础镜像");
         progress?.Report($"[fake] STEP 5/5 : 成功标记 {tag}");
+        var trimmed = tag?.Trim() ?? "";
+        if (trimmed.Length > 0)
+        {
+            lock (_gate)
+            {
+                if (!_images.Any(i => i.SourceKind == ImageSourceKind.CliDefaultSession &&
+                                      string.Equals(i.Reference, trimmed, StringComparison.OrdinalIgnoreCase)))
+                    _images.Add(CreateImageLocked(trimmed, ImageSourceKind.CliDefaultSession, "default"));
+            }
+        }
         return Task.CompletedTask;
     }
 
-    public Task<string> GetLogsAsync(string name, CancellationToken ct = default) =>
-        Task.FromResult($"[fake logs] container {name} is running…");
-
-    public Task<IReadOnlyList<StatInfo>> GetStatsAsync(CancellationToken ct = default) =>
-        Task.FromResult<IReadOnlyList<StatInfo>>(new List<StatInfo>
+    public Task<string> GetLogsAsync(string name, CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        lock (_gate)
         {
-            new() { Container = "web", Cpu = "0.52%", Mem = "14.2MiB / 2GiB", MemPercent = "0.69%", NetIo = "1.2kB / 0B", BlockIo = "0B / 0B", Pids = "12" },
-            new() { Container = "db", Cpu = "2.31%", Mem = "48.7MiB / 2GiB", MemPercent = "2.38%", NetIo = "3.4kB / 1.1kB", BlockIo = "2.0MB / 0B", Pids = "21" },
-        });
+            var target = FindContainerLocked(name);
+            if (target is not null)
+                return Task.FromResult(_logs.TryGetValue(target.Name, out var log)
+                    ? log
+                    : $"[fake logs] container {target.Name} is {target.Status.ToLowerInvariant()}…");
+            return Task.FromResult($"[fake logs] container {ResolveContainerName(name)} is running…");
+        }
+    }
 
-    public Task<IReadOnlyList<StatInfo>> GetStatsSnapshotAsync(CancellationToken ct = default) =>
-        Task.FromResult<IReadOnlyList<StatInfo>>(new List<StatInfo>
+    public Task<IReadOnlyList<StatInfo>> GetStatsAsync(CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        lock (_gate) return Task.FromResult<IReadOnlyList<StatInfo>>(_stats.Select(CloneStat).ToList());
+    }
+
+    public Task<IReadOnlyList<StatInfo>> GetStatsSnapshotAsync(CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        lock (_gate)
         {
-            new() { Container = "web", Cpu = "0.52%", Mem = "14.2MiB / 2GiB", MemPercent = "0.69%",
-                    NetIo = "1.2kB / 0B", BlockIo = "0B / 0B", Pids = "12",
-                    CpuPercent = 0.52, MemUsedBytes = 14889779, HasNumbers = true },
-            new() { Container = "db", Cpu = "2.31%", Mem = "48.7MiB / 2GiB", MemPercent = "2.38%",
-                    NetIo = "3.4kB / 1.1kB", BlockIo = "2.0MB / 0B", Pids = "21",
-                    CpuPercent = 2.31, MemUsedBytes = 51060327, HasNumbers = true },
-        });
-
-    public Task<IReadOnlyList<NetworkInfo>> ListNetworksAsync(CancellationToken ct = default) =>
-        Task.FromResult<IReadOnlyList<NetworkInfo>>(new List<NetworkInfo>
-        {
-            new() { Name = "bridge", Driver = "bridge", Scope = "local" },
-            new() { Name = "wslcUI-net", Driver = "bridge", Scope = "local" },
-        });
-
-    public Task CreateNetworkAsync(string name, IEnumerable<string>? labels = null, CancellationToken ct = default) => Task.CompletedTask;
-
-    public Task RemoveNetworkAsync(string name, CancellationToken ct = default) => Task.CompletedTask;
-
-    public Task<IReadOnlyList<VolumeInfo>> ListVolumesAsync(CancellationToken ct = default) =>
-        Task.FromResult<IReadOnlyList<VolumeInfo>>(new List<VolumeInfo>
-        {
-            new() { Name = "data-vol", Driver = "guest" },
-            new() { Name = "cache-vol", Driver = "vhd" },
-        });
-
-    public Task CreateVolumeAsync(string name, IEnumerable<string>? labels = null, CancellationToken ct = default) => Task.CompletedTask;
-
-    public Task RemoveVolumeAsync(string name, CancellationToken ct = default) => Task.CompletedTask;
-
-    public Task<IReadOnlyList<ContainerMount>> InspectContainerAsync(string name, CancellationToken ct = default) =>
-        Task.FromResult<IReadOnlyList<ContainerMount>>(name switch
-        {
-            "web" => new List<ContainerMount>
+            return Task.FromResult<IReadOnlyList<StatInfo>>(_stats.Select(s =>
             {
-                new() { Name = "web-data", Destination = "/usr/share/nginx/html",
-                        Source = "web-data", Type = "volume", ReadWrite = true },
-            },
-            "db" => new List<ContainerMount>
-            {
-                // 双卷覆盖多挂载显示 + RO 徽章
-                new() { Name = "redis-data", Destination = "/data",
-                        Source = "redis-data", Type = "volume", ReadWrite = true },
-                new() { Name = "", Destination = "/etc/redis/conf.d",
-                        Source = "/Users/me/cfg/redis", Type = "bind", ReadWrite = false },
-            },
-            _ => Array.Empty<ContainerMount>(),
-        });
+                var copy = CloneStat(s);
+                copy.CpuPercent = 0.12;
+                copy.MemUsedBytes = 12 * 1024 * 1024;
+                copy.HasNumbers = true;
+                return copy;
+            }).ToList());
+        }
+    }
 
-    // ---- prune（离线开发用：回显一段与真实 CLI 同形状的输出）----
-    public Task<string> PruneContainersAsync(CancellationToken ct = default) =>
-        Task.FromResult("Deleted Containers:\n0f1e2d3c4b5a\n\nTotal reclaimed space: 0B\n");
+    private static StatInfo CloneStat(StatInfo s) => new()
+    {
+        ContainerId = s.ContainerId, Container = s.Container, Cpu = s.Cpu, Mem = s.Mem,
+        MemPercent = s.MemPercent, NetIo = s.NetIo, BlockIo = s.BlockIo, Pids = s.Pids,
+        CpuPercent = s.CpuPercent, MemUsedBytes = s.MemUsedBytes, HasNumbers = s.HasNumbers,
+    };
+
+    public Task<IReadOnlyList<NetworkInfo>> ListNetworksAsync(CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        lock (_gate) return Task.FromResult<IReadOnlyList<NetworkInfo>>(_networks.Select(n =>
+            new NetworkInfo { Name = n.Name, Driver = n.Driver, Scope = n.Scope }).ToList());
+    }
+
+    public Task CreateNetworkAsync(string name, IEnumerable<string>? labels = null, CancellationToken ct = default)
+    {
+        lock (_gate)
+        {
+            if (!_networks.Any(n => string.Equals(n.Name, name, StringComparison.OrdinalIgnoreCase)))
+                _networks.Add(new NetworkInfo { Name = name, Driver = "bridge", Scope = "local" });
+        }
+        return Task.CompletedTask;
+    }
+
+    public Task RemoveNetworkAsync(string name, CancellationToken ct = default)
+    {
+        lock (_gate) _networks.RemoveAll(n => string.Equals(n.Name, name, StringComparison.OrdinalIgnoreCase));
+        return Task.CompletedTask;
+    }
+
+    public Task<IReadOnlyList<VolumeInfo>> ListVolumesAsync(CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        lock (_gate) return Task.FromResult<IReadOnlyList<VolumeInfo>>(_volumes.Select(v =>
+            new VolumeInfo { Name = v.Name, Driver = v.Driver, Mountpoint = v.Mountpoint }).ToList());
+    }
+
+    public Task CreateVolumeAsync(string name, IEnumerable<string>? labels = null, CancellationToken ct = default)
+    {
+        lock (_gate)
+        {
+            if (!_volumes.Any(v => string.Equals(v.Name, name, StringComparison.OrdinalIgnoreCase)))
+                _volumes.Add(new VolumeInfo { Name = name, Driver = "guest" });
+        }
+        return Task.CompletedTask;
+    }
+
+    public Task RemoveVolumeAsync(string name, CancellationToken ct = default)
+    {
+        lock (_gate) _volumes.RemoveAll(v => string.Equals(v.Name, name, StringComparison.OrdinalIgnoreCase));
+        return Task.CompletedTask;
+    }
+
+    public Task<IReadOnlyList<ContainerMount>> InspectContainerAsync(string name, CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        lock (_gate)
+        {
+            var target = FindContainerLocked(name);
+            if (target is not null && _mounts.TryGetValue(target.Name, out var mounts))
+                return Task.FromResult<IReadOnlyList<ContainerMount>>(mounts.ToList());
+            return Task.FromResult<IReadOnlyList<ContainerMount>>(Array.Empty<ContainerMount>());
+        }
+    }
+
+    public Task<string> PruneContainersAsync(CancellationToken ct = default)
+    {
+        lock (_gate) _containers.RemoveAll(c => !c.IsRunning);
+        return Task.FromResult("Deleted Containers:\n0f1e2d3c4b5a\n\nTotal reclaimed space: 0B\n");
+    }
 
     public Task<string> PruneImagesAsync(bool all, CancellationToken ct = default) =>
         Task.FromResult(all
@@ -139,7 +418,6 @@ public sealed class FakeWslcClient : IWslcClient
     public Task<string> PruneVolumesAsync(CancellationToken ct = default) =>
         Task.FromResult("Deleted Volumes:\ncache-vol\n");
 
-    // ---- 容器内文件系统（离线开发用假树）----
     public Task<IReadOnlyList<ContainerFileEntry>> ListDirectoryAsync(
         string container, string path, CancellationToken ct = default) =>
         Task.FromResult<IReadOnlyList<ContainerFileEntry>>(path switch
@@ -178,7 +456,6 @@ public sealed class FakeWslcClient : IWslcClient
     public Task DeletePathAsync(string container, string path, CancellationToken ct = default) =>
         Task.CompletedTask;
 
-    // ---- 镜像 push/tag/save/load/import（离线假实现）----
     public Task PushImageAsync(
         string reference,
         bool allTags = false,
@@ -186,14 +463,64 @@ public sealed class FakeWslcClient : IWslcClient
         IProgress<string>? progress = null,
         CancellationToken ct = default)
     {
-        // 与真机一致的进度流形态，让 UI 在离线开发时也能验证滚动日志区。
         progress?.Report($"[fake] 正在推送 {reference}{(allTags ? "（含全部标签）" : "")} …");
         progress?.Report("[fake] 推送完成");
         return Task.CompletedTask;
     }
 
-    public Task TagImageAsync(string source, string target, CancellationToken ct = default) =>
-        Task.CompletedTask;
+    public Task PushImageAsync(
+        ImageInfo image, bool allTags = false, bool quiet = false,
+        IProgress<string>? progress = null, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(image);
+        if (image.SourceKind == ImageSourceKind.SdkSession)
+            throw new InvalidOperationException("SDK 会话镜像不能直接推送。");
+        lock (_gate)
+        {
+            if (!_images.Any(i => i.SourceKind == ImageSourceKind.CliDefaultSession && i.Identity.MatchesStrict(image)))
+                throw new InvalidOperationException("镜像身份已变化或不存在，已拒绝推送。");
+        }
+        return PushImageAsync(image.Reference, allTags, quiet, progress, ct);
+    }
+
+    public Task TagImageAsync(string source, string target, CancellationToken ct = default)
+    {
+        lock (_gate)
+        {
+            var origin = _images.FirstOrDefault(i => i.SourceKind == ImageSourceKind.CliDefaultSession &&
+                string.Equals(i.Reference, source, StringComparison.Ordinal));
+            if (origin is not null)
+            {
+                var (repo, tag) = ImageIdentity.SplitReference(target);
+                _images.Add(new ImageInfo
+                {
+                    Repository = repo, Tag = tag, Id = origin.Id, Digest = origin.Digest,
+                    Size = origin.Size, SourceKind = ImageSourceKind.CliDefaultSession, Session = "default",
+                });
+            }
+        }
+        return Task.CompletedTask;
+    }
+
+    public Task TagImageAsync(ImageInfo source, string target, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        if (source.SourceKind == ImageSourceKind.SdkSession)
+            throw new InvalidOperationException("SDK 会话镜像不能直接打标签。");
+        lock (_gate)
+        {
+            var origin = _images.FirstOrDefault(i => i.SourceKind == ImageSourceKind.CliDefaultSession &&
+                i.Identity.MatchesStrict(source));
+            if (origin is null) throw new InvalidOperationException("镜像身份已变化或不存在，已拒绝打标签。");
+            var (repo, tag) = ImageIdentity.SplitReference(target);
+            _images.Add(new ImageInfo
+            {
+                Repository = repo, Tag = tag, Id = origin.Id, Digest = origin.Digest,
+                Size = origin.Size, SourceKind = ImageSourceKind.CliDefaultSession, Session = "default",
+            });
+        }
+        return Task.CompletedTask;
+    }
 
     public Task<string> SaveImagesAsync(
         IReadOnlyList<string> references, string outputPath, CancellationToken ct = default) =>
@@ -201,14 +528,12 @@ public sealed class FakeWslcClient : IWslcClient
 
     public Task<string> LoadImagesAsync(
         string inputPath, bool quiet = false, CancellationToken ct = default) =>
-        Task.FromResult($"已加载映像: nginx:latest\n已加载映像: alpine:latest");
+        Task.FromResult("已加载映像: nginx:latest\n已加载映像: alpine:latest");
 
     public Task<string> ImportImageAsync(
         string filePath, string? reference = null, CancellationToken ct = default) =>
         Task.FromResult("5444d31e953a");
 
-    // ---- registry 登录（离线假实现）----
-    // 假实现**不回显也不存储**密码：离线开发同样不该养成把凭据写进日志的习惯。
     public Task RegistryLoginAsync(
         string? server, string? username, string password, CancellationToken ct = default) =>
         Task.CompletedTask;
@@ -216,16 +541,14 @@ public sealed class FakeWslcClient : IWslcClient
     public Task RegistryLogoutAsync(string? server = null, CancellationToken ct = default) =>
         Task.CompletedTask;
 
-    // ---- 容器导出 / 强杀 ----
     public Task ExportContainerAsync(
         string container, string outputPath, CancellationToken ct = default) =>
         Task.CompletedTask;
 
     public Task KillContainerAsync(
         string container, string? signal = null, CancellationToken ct = default) =>
-        Task.CompletedTask;
+        MutateContainerAsync(container, c => { c.Status = "Exited (137) just now"; c.Ports = "—"; }, ct);
 
-    // ---- 网络接入 / 断开 ----
     public Task ConnectNetworkAsync(
         string network, string container, CancellationToken ct = default) =>
         Task.CompletedTask;
@@ -234,17 +557,16 @@ public sealed class FakeWslcClient : IWslcClient
         string network, string container, CancellationToken ct = default) =>
         Task.CompletedTask;
 
-    // ---- 系统信息（离线假数据）----
     public Task<SystemInfo> GetSystemInfoAsync(CancellationToken ct = default) =>
         Task.FromResult(new SystemInfo
         {
-            WslVersion = "3.0.1.0",
+            WslVersion = "3.1.0.0",
             KernelVersion = "6.18.40.1-1",
             Direct3DVersion = "1.611.1-81528511",
             DxCoreVersion = "10.0.26100.1-240331-1435.ge-release",
             WindowsVersion = "10.0.26300.9550",
             SettingsFile = @"C:\Users\demo\AppData\Local\wslc\settings.yaml",
-            SessionManagerVersion = "3.0.1",
+            SessionManagerVersion = "3.1.0",
             SessionCount = 1,
             Sessions = new List<WslcSessionInfo>
             {
@@ -252,8 +574,6 @@ public sealed class FakeWslcClient : IWslcClient
             },
         });
 
-    // ---- 事件流历史回读（离线开发用：回显几行与真实 CLI 同形状的事件）----
-    // 真实 `wslc events` 永不自行退出，实现是「逐行读 + 空闲即止」；这里直接给结果。
     public Task<IReadOnlyList<ContainerEvent>> ListEventsAsync(
         string? since, CancellationToken ct = default) =>
         Task.FromResult<IReadOnlyList<ContainerEvent>>(new List<ContainerEvent>
@@ -261,21 +581,21 @@ public sealed class FakeWslcClient : IWslcClient
             new()
             {
                 Timestamp = DateTimeOffset.Now.AddSeconds(-30),
-                Category = "container", Action = "create", ObjectId = "0f1e2d3c4b5a6789abcdef0123456789abcdef0123456789abcdef0123456789",
+                Category = "container", Action = "create", ObjectId = WebContainerId,
                 Name = "web", Image = "nginx:latest", Details = "image=nginx:latest, name=web",
                 Fields = new Dictionary<string, string> { ["image"] = "nginx:latest", ["name"] = "web" },
             },
             new()
             {
                 Timestamp = DateTimeOffset.Now.AddSeconds(-20),
-                Category = "container", Action = "start", ObjectId = "0f1e2d3c4b5a6789abcdef0123456789abcdef0123456789abcdef0123456789",
+                Category = "container", Action = "start", ObjectId = WebContainerId,
                 Name = "web", Image = "nginx:latest", Details = "image=nginx:latest, name=web",
                 Fields = new Dictionary<string, string> { ["image"] = "nginx:latest", ["name"] = "web" },
             },
             new()
             {
                 Timestamp = DateTimeOffset.Now.AddSeconds(-10),
-                Category = "container", Action = "stop", ObjectId = "0f1e2d3c4b5a6789abcdef0123456789abcdef0123456789abcdef0123456789",
+                Category = "container", Action = "stop", ObjectId = WebContainerId,
                 Name = "web", Image = "nginx:latest", Details = "exitCode=137, image=nginx:latest, name=web",
                 Fields = new Dictionary<string, string>
                 {
@@ -283,4 +603,367 @@ public sealed class FakeWslcClient : IWslcClient
                 },
             },
         });
+
+    // ---------------- persistent container create/run ----------------
+
+    public Task<ContainerCreateResult> CreateContainerAsync(
+        ContainerCreateOptions options, CancellationToken ct = default) =>
+        ExecuteCreateAsync(options, run: false, progress: null, ct);
+
+    public Task<ContainerCreateResult> RunContainerAsync(
+        ContainerCreateOptions options, IProgress<string>? progress = null, CancellationToken ct = default) =>
+        ExecuteCreateAsync(options, run: true, progress, ct);
+
+    private async Task<ContainerCreateResult> ExecuteCreateAsync(
+        ContainerCreateOptions options, bool run, IProgress<string>? progress, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        var imageRef = options.ImageReference?.Trim() ?? "";
+        var preview = imageRef.Length == 0 ? "" : ContainerCommandBuilder.BuildPreview(options, run).PreviewText;
+        Interlocked.Increment(ref _createCalls);
+        if (options.Image?.SourceKind == ImageSourceKind.SdkSession ||
+            options.ImageIdentity?.SourceKind == ImageSourceKind.SdkSession)
+        {
+            return new ContainerCreateResult
+            {
+                Outcome = ContainerCreateOutcome.ValidationFailed,
+                ImageReference = imageRef,
+                Message = "SDK 会话镜像不能直接创建持久化容器；请先在默认会话重新拉取。",
+                CommandPreview = preview,
+            };
+        }
+        if (ct.IsCancellationRequested)
+        {
+            return new ContainerCreateResult
+            {
+                Outcome = ContainerCreateOutcome.Canceled,
+                ImageReference = imageRef,
+                Message = "操作在执行前已取消，未创建容器。",
+                CommandPreview = preview,
+            };
+        }
+
+        ContainerCreateResult? precreated = null;
+        if (CreateGate is { } gate)
+        {
+            if (CreateSurvivesCancellation)
+                precreated = TryCreateLocked(options, run, preview, progress);
+            try
+            {
+                await gate.Task.WaitAsync(ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                if (precreated is { Created: true })
+                {
+                    return new ContainerCreateResult
+                    {
+                        Outcome = ContainerCreateOutcome.Canceled,
+                        Created = true,
+                        Started = precreated.Started,
+                        ExitedImmediately = precreated.ExitedImmediately,
+                        ContainerId = precreated.ContainerId,
+                        ContainerName = precreated.ContainerName,
+                        ImageReference = imageRef,
+                        Message = $"已请求取消；检测到容器已创建（{precreated.ContainerName}），不会自动删除，请核实后管理。",
+                        CommandPreview = preview,
+                    };
+                }
+                return new ContainerCreateResult
+                {
+                    Outcome = ContainerCreateOutcome.Canceled,
+                    ImageReference = imageRef,
+                    Message = "已请求取消，未创建容器。",
+                    CommandPreview = preview,
+                };
+            }
+            if (precreated is not null) return precreated;
+        }
+
+        if (CreateDelay > TimeSpan.Zero)
+        {
+            try { await Task.Delay(CreateDelay, ct).ConfigureAwait(false); }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                if (CreateSurvivesCancellation)
+                {
+                    var precreatedOnDelay = TryCreateLocked(options, run, preview, progress);
+                    if (precreatedOnDelay.Created)
+                    {
+                        return new ContainerCreateResult
+                        {
+                            Outcome = ContainerCreateOutcome.Canceled,
+                            Created = true,
+                            Started = precreatedOnDelay.Started,
+                            ExitedImmediately = precreatedOnDelay.ExitedImmediately,
+                            ContainerId = precreatedOnDelay.ContainerId,
+                            ContainerName = precreatedOnDelay.ContainerName,
+                            ImageReference = imageRef,
+                            Message = $"已请求取消；检测到容器已创建（{precreatedOnDelay.ContainerName}），不会自动删除，请核实后管理。",
+                            CommandPreview = preview,
+                        };
+                    }
+                }
+                return new ContainerCreateResult
+                {
+                    Outcome = ContainerCreateOutcome.Canceled,
+                    ImageReference = imageRef,
+                    Message = "已请求取消，未创建容器。",
+                    CommandPreview = preview,
+                };
+            }
+        }
+        if (NextCreateError is { } failure)
+        {
+            NextCreateError = null;
+            return new ContainerCreateResult
+            {
+                Outcome = ContainerCreateOutcome.Failed,
+                ImageReference = imageRef,
+                Message = "创建容器失败。",
+                Error = failure.Message,
+                CommandPreview = preview,
+            };
+        }
+        progress?.Report(run ? "正在创建并启动容器…" : "正在创建容器…");
+        return TryCreateLocked(options, run, preview, progress);
+    }
+
+    private ContainerCreateResult TryCreateLocked(
+        ContainerCreateOptions options, bool run, string preview, IProgress<string>? progress)
+    {
+        var imageRef = options.ImageReference?.Trim() ?? "";
+        if (imageRef.Length == 0)
+        {
+            return new ContainerCreateResult
+            {
+                Outcome = ContainerCreateOutcome.ValidationFailed,
+                Message = "请先选择镜像。",
+                CommandPreview = preview,
+            };
+        }
+        lock (_gate)
+        {
+            var image = options.Image;
+            if (options.ImageIdentity is { } identity && options.Image is null)
+            {
+                var candidate = _images.FirstOrDefault(i => i.SourceKind == identity.SourceKind &&
+                    string.Equals(i.Reference, imageRef, StringComparison.Ordinal) &&
+                    (identity.NormalizedId.Length == 0 || i.Identity.MatchesStrict(identity)));
+                if (candidate is not null)
+                    image = candidate;
+            }
+            if (image is not null)
+            {
+                if (image.SourceKind != ImageSourceKind.CliDefaultSession)
+                    return new ContainerCreateResult
+                    {
+                        Outcome = ContainerCreateOutcome.ValidationFailed,
+                        ImageReference = imageRef,
+                        Message = "SDK 会话镜像不能直接创建持久化容器；请先在默认会话重新拉取。",
+                        CommandPreview = preview,
+                    };
+                if (!_images.Any(i => i.SourceKind == ImageSourceKind.CliDefaultSession && i.Identity.MatchesStrict(image)))
+                    return new ContainerCreateResult
+                    {
+                        Outcome = ContainerCreateOutcome.Failed,
+                        ImageReference = imageRef,
+                        Message = "镜像身份已变化或不存在，已拒绝创建。",
+                        CommandPreview = preview,
+                    };
+            }
+            else if (!_images.Any(i => i.SourceKind == ImageSourceKind.CliDefaultSession &&
+                                       string.Equals(i.Reference, imageRef, StringComparison.OrdinalIgnoreCase)))
+            {
+                return new ContainerCreateResult
+                {
+                    Outcome = ContainerCreateOutcome.Failed,
+                    ImageReference = imageRef,
+                    Message = "镜像不存在，请先拉取到默认会话。",
+                    CommandPreview = preview,
+                };
+            }
+
+            var name = options.ContainerName?.Trim() ?? "";
+            if (name.Length > 0 && _containers.Any(c => string.Equals(c.Name, name, StringComparison.OrdinalIgnoreCase)))
+                return new ContainerCreateResult
+                {
+                    Outcome = ContainerCreateOutcome.Failed,
+                    ImageReference = imageRef,
+                    Message = $"已存在名为「{name}」的容器。",
+                    CommandPreview = preview,
+                };
+
+            var network = options.Network?.Trim() ?? "";
+            if (network.Length > 0 && !_networks.Any(n =>
+                    string.Equals(n.Name, network, StringComparison.OrdinalIgnoreCase)))
+                return new ContainerCreateResult
+                {
+                    Outcome = ContainerCreateOutcome.Failed,
+                    ImageReference = imageRef,
+                    Message = $"网络「{network}」不存在，请刷新后重新选择。",
+                    CommandPreview = preview,
+                };
+
+            var hostPorts = new HashSet<int>();
+            foreach (var mapping in options.PortMappings ?? new List<ContainerPortMapping>())
+            {
+                if (mapping is null) continue;
+                if (!int.TryParse(mapping.HostPort?.Trim(), out var hostPort)) continue;
+                if (OccupiedHostPorts.Contains(hostPort) || hostPorts.Contains(hostPort))
+                    return new ContainerCreateResult
+                    {
+                        Outcome = ContainerCreateOutcome.Failed,
+                        ImageReference = imageRef,
+                        Message = $"宿主机端口 {hostPort} 已被占用。",
+                        CommandPreview = preview,
+                    };
+                hostPorts.Add(hostPort);
+            }
+
+            if (name.Length == 0)
+            {
+                var suffix = Guid.NewGuid().ToString("N")[..8];
+                name = "wslcui-" + suffix;
+                while (_containers.Any(c => string.Equals(c.Name, name, StringComparison.OrdinalIgnoreCase)))
+                    name = "wslcui-" + Guid.NewGuid().ToString("N")[..8];
+            }
+            var id = Convert.ToHexString(SHA256.HashData(
+                Encoding.UTF8.GetBytes($"container|{Guid.NewGuid():N}|{name}"))).ToLowerInvariant();
+            while (_containers.Any(c => string.Equals(c.Id, id, StringComparison.OrdinalIgnoreCase)))
+                id = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(Guid.NewGuid().ToString("N")))).ToLowerInvariant();
+
+            var failStart = run && FailNextStart;
+            if (run) FailNextStart = false;
+            var exitImmediately = run && !failStart && ExitImmediatelyAfterStart;
+            if (run && !failStart) ExitImmediatelyAfterStart = false;
+
+            var container = new ContainerInfo
+            {
+                Id = id,
+                Name = name,
+                Image = imageRef,
+                Status = !run || failStart ? "Created" : exitImmediately ? "Exited (0) just now" : "Running",
+                CreatedAt = DateTimeOffset.Now.ToString("yyyy-MM-dd HH:mm:ss"),
+                Ports = run && !failStart && !exitImmediately ? FormatPorts(options) : "—",
+            };
+            var mounts = (options.VolumeMappings ?? new List<ContainerVolumeMapping>())
+                .Where(m => m is not null && (!string.IsNullOrWhiteSpace(m.Source) || !string.IsNullOrWhiteSpace(m.Target)))
+                .Select(m =>
+                {
+                    var isBind = string.Equals(m.Kind, ContainerVolumeMapping.BindKind, StringComparison.OrdinalIgnoreCase);
+                    return new ContainerMount
+                    {
+                        Name = isBind ? "" : m.Source,
+                        Source = m.Source,
+                        Destination = m.Target,
+                        Type = isBind ? "bind" : "volume",
+                        ReadWrite = !m.ReadOnly,
+                    };
+                }).ToList();
+            foreach (var tmpfs in options.TmpfsMounts ?? new List<string>())
+            {
+                if (!string.IsNullOrWhiteSpace(tmpfs))
+                    mounts.Add(new ContainerMount { Source = "", Destination = tmpfs.Trim(), Type = "tmpfs", ReadWrite = true });
+            }
+            container.Mounts = mounts;
+            container.MountsLoaded = true;
+            _containers.Add(container);
+            _mounts[name] = mounts;
+            _containerHostPorts[id] = hostPorts;
+            _logs[name] = $"[fake logs] container {name} is {container.Status.ToLowerInvariant()}…";
+            AddOrUpdateStatLocked(container);
+            progress?.Report($"容器 {name} 已创建。");
+
+            if (!run)
+            {
+                return new ContainerCreateResult
+                {
+                    Outcome = ContainerCreateOutcome.CreatedOnly,
+                    Created = true,
+                    ContainerId = id,
+                    ContainerName = name,
+                    ImageReference = imageRef,
+                    Message = $"容器 {name} 已创建。",
+                    CommandPreview = preview,
+                };
+            }
+            if (failStart)
+            {
+                return new ContainerCreateResult
+                {
+                    Outcome = ContainerCreateOutcome.CreatedButStartFailed,
+                    Created = true,
+                    ContainerId = id,
+                    ContainerName = name,
+                    ImageReference = imageRef,
+                    Message = $"容器 {name} 已创建，但未能启动（Created）；可查看日志或重新启动。",
+                    Error = "模拟：启动失败",
+                    CommandPreview = preview,
+                };
+            }
+            if (exitImmediately)
+            {
+                return new ContainerCreateResult
+                {
+                    Outcome = ContainerCreateOutcome.StartedButExited,
+                    Created = true,
+                    Started = true,
+                    ExitedImmediately = true,
+                    ContainerId = id,
+                    ContainerName = name,
+                    ImageReference = imageRef,
+                    Message = $"容器 {name} 已启动，但当前已退出（Exited (0)）；可查看日志或重新启动。",
+                    CommandPreview = preview,
+                };
+            }
+            return new ContainerCreateResult
+            {
+                Outcome = ContainerCreateOutcome.Succeeded,
+                Created = true,
+                Started = true,
+                ContainerId = id,
+                ContainerName = name,
+                ImageReference = imageRef,
+                Message = $"容器 {name} 已创建并启动。",
+                CommandPreview = preview,
+            };
+        }
+    }
+
+    private void AddOrUpdateStatLocked(ContainerInfo container)
+    {
+        var existing = _stats.FirstOrDefault(s =>
+            string.Equals(s.ContainerId, container.Id, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(s.Container, container.Name, StringComparison.Ordinal));
+        if (existing is null)
+        {
+            existing = new StatInfo
+            {
+                ContainerId = container.Id, Container = container.Name, Cpu = "0.00%",
+                Mem = "0B / 0B", MemPercent = "0.00%", NetIo = "0B / 0B", BlockIo = "0B / 0B", Pids = "0",
+                CpuPercent = 0, MemUsedBytes = 0, HasNumbers = true,
+            };
+            _stats.Add(existing);
+        }
+        existing.Cpu = container.IsRunning ? "0.52%" : "0.00%";
+        existing.Mem = container.IsRunning ? "14.2MiB / 2GiB" : "0B / 0B";
+        existing.MemPercent = container.IsRunning ? "0.69%" : "0.00%";
+        existing.NetIo = container.IsRunning ? "1.2kB / 0B" : "0B / 0B";
+        existing.BlockIo = "0B / 0B";
+        existing.Pids = container.IsRunning ? "12" : "0";
+    }
+
+    private static string FormatPorts(ContainerCreateOptions options)
+    {
+        var specs = (options.PortMappings ?? new List<ContainerPortMapping>())
+            .Where(p => p is not null && !string.IsNullOrWhiteSpace(p.HostPort) && !string.IsNullOrWhiteSpace(p.ContainerPort))
+            .Select(p =>
+            {
+                var host = string.IsNullOrWhiteSpace(p.HostAddress) ? "0.0.0.0" : p.HostAddress.Trim();
+                var proto = string.IsNullOrWhiteSpace(p.Protocol) ? "tcp" : p.Protocol.Trim().ToLowerInvariant();
+                return $"{host}:{p.HostPort.Trim()}->{p.ContainerPort.Trim()}/{proto}";
+            }).ToList();
+        return specs.Count > 0 ? string.Join(", ", specs) : "—";
+    }
 }
