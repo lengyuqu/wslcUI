@@ -1060,12 +1060,11 @@ internal static partial class WslcCli
         return true;
     }
 
-    // ---- container inspect（CLI bridge：SDK 3.0.1 无 inspect 投影）
+    // ---- container inspect（CLI bridge：SDK 3.1.0 无 CLI 命名空间 inspect 投影）
     // `wslc list -a` 只返回简表（ID/名称/映像/状态/端口），容器与卷/网络的
     // 关联关系统统不在表里。Mounts 必须单独 `wslc inspect <name>` 走 JSON。
-    // 输出形态：外层是单元素数组的 JSON（wslc 2.9.9.0 实测，
-    // `Cmd / Env / HostConfig / Mounts / NetworkSettings / ...`）。
-    // 多个 Name 时返回多元素数组，下面按数组逐元素解析并合并 Mounts。
+    // 真实证据：wslc 2.9.9.0 输出为单元素数组，夹具只确认 Name/Mounts[]；
+    // v1.9.0 的其余诊断字段按白名单兼容解析，尚未在真实 wslc 3.1.0 容器上验证。
     public static async Task<IReadOnlyList<ContainerMount>> InspectContainerAsync(string name, CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(name))
@@ -1074,49 +1073,29 @@ internal static partial class WslcCli
         return exit == 0 ? ParseContainerInspect(stdout) : throw CliFailed("wslc inspect", exit, stderr);
     }
 
-    internal static IReadOnlyList<ContainerMount> ParseContainerInspect(string output)
+    /// <summary>
+    /// v1.9.0 诊断共享入口：一次 <c>wslc inspect &lt;id&gt; --format json</c> 同时得到
+    /// 挂载与安全诊断投影。失败消息固定且不含原始输出/stderr 原文，避免敏感内容进入
+    /// 异常或 AppLog。调用方仍须在查询前后复验可信容器 ID。
+    /// </summary>
+    public static async Task<ContainerInspectSnapshot> InspectContainerDetailsAsync(
+        string id, CancellationToken ct)
     {
-        var result = new List<ContainerMount>();
-        if (string.IsNullOrWhiteSpace(output)) return result;
-
-        // 裸 JsonException 从「选中容器」这条按需路径冒出来时，用户只看到一串天书；
-        // 包一层说清上下文。静默返回空列表更糟 —— 那等于把"读不到挂载"谎报成
-        // "这个容器没有挂载"。
-        using var doc = ParseJsonOrExplain(output, "wslc inspect");
-
-        // wslc 2.9.9.0 实测根是单元素数组；但 list/images/stats 都出现过"单对象"形态，
-        // 这里一并接受根对象，免得换个形态就静默返回空。
-        foreach (var c in EnumerateInspectRoots(doc.RootElement))
-        {
-            if (c.ValueKind != System.Text.Json.JsonValueKind.Object) continue;
-            if (!c.TryGetProperty("Mounts", out var mounts) ||
-                mounts.ValueKind != System.Text.Json.JsonValueKind.Array)
-                continue;
-
-            foreach (var m in mounts.EnumerateArray())
-            {
-                if (m.ValueKind != System.Text.Json.JsonValueKind.Object) continue;
-                string S(string p) => m.TryGetProperty(p, out var v) && v.ValueKind == System.Text.Json.JsonValueKind.String
-                    ? v.GetString() ?? "" : "";
-                var dest = S("Destination");
-                // 三种类型（volume / bind / tmpfs）至少要有 Destination；空则跳过，避免显示" → "。
-                if (dest.Length == 0) continue;
-                var rw = m.TryGetProperty("ReadWrite", out var rv) &&
-                         rv.ValueKind is System.Text.Json.JsonValueKind.True or System.Text.Json.JsonValueKind.False
-                    ? rv.GetBoolean()
-                    : true;
-                result.Add(new ContainerMount
-                {
-                    Name = S("Name"),
-                    Destination = dest,
-                    Source = S("Source"),
-                    Type = S("Type"),
-                    ReadWrite = rw,
-                });
-            }
-        }
-        return result;
+        if (string.IsNullOrWhiteSpace(id))
+            throw new ArgumentException("容器 ID 不能为空。", nameof(id));
+        var (exit, stdout, stderr) = await RunAsync(
+            new[] { "inspect", id, "--format", "json" }, ct).ConfigureAwait(false);
+        if (exit != 0)
+            throw new InvalidOperationException(
+                $"wslc inspect 失败（退出码 {exit}），未取得可验证的诊断数据。");
+        return ContainerInspectParser.ParseSnapshot(stdout);
     }
+
+    internal static IReadOnlyList<ContainerMount> ParseContainerInspect(string output) =>
+        ContainerInspectParser.ParseMountsLenient(output);
+
+    internal static ContainerInspectSnapshot ParseContainerInspectDetails(string output) =>
+        ContainerInspectParser.ParseSnapshot(output);
 
     /// <summary>解析 JSON，失败时带上"哪条命令 + 原文开头"的上下文再抛。</summary>
     private static System.Text.Json.JsonDocument ParseJsonOrExplain(string output, string command)
@@ -1132,17 +1111,6 @@ internal static partial class WslcCli
             throw new InvalidOperationException(
                 $"{command} 的输出不是有效 JSON（{ex.Message}）。原文开头：{head}", ex);
         }
-    }
-
-    /// <summary>
-    /// inspect 根的形态兼容：数组逐元素、单对象算一个元素、其余（字符串/数字）为空。
-    /// </summary>
-    private static IEnumerable<System.Text.Json.JsonElement> EnumerateInspectRoots(
-        System.Text.Json.JsonElement root)
-    {
-        if (root.ValueKind == System.Text.Json.JsonValueKind.Array) return root.EnumerateArray();
-        if (root.ValueKind == System.Text.Json.JsonValueKind.Object) return new[] { root };
-        return Array.Empty<System.Text.Json.JsonElement>();
     }
 
     private static async Task<(int Exit, string Stdout, string Stderr)> RunAsync(

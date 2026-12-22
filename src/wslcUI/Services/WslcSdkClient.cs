@@ -49,7 +49,7 @@ namespace wslcUI.Services;
 ///   - CreateVolumeAsync    ← `wslc volume create &lt;name&gt;`
 ///   - RemoveVolumeAsync    ← `wslc volume remove &lt;name&gt;`
 /// </summary>
-public sealed class WslcSdkClient : IWslcClient, IImageSourceAwareClient, IContainerLogsClient, IDisposable
+public sealed class WslcSdkClient : IWslcClient, IImageSourceAwareClient, IContainerLogsClient, IContainerDiagnosticsClient, IDisposable
 {
     private readonly string _storagePath =
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -494,6 +494,10 @@ public sealed class WslcSdkClient : IWslcClient, IImageSourceAwareClient, IConta
     // ---- container inspect (CLI bridge: SDK 3.0.1 无 inspect 投影，wslc list -a 不带 Mounts) ----
     public Task<IReadOnlyList<ContainerMount>> InspectContainerAsync(string name, CancellationToken ct = default) =>
         WslcCli.InspectContainerAsync(name, ct);
+
+    public Task<ContainerInspectSnapshot> InspectContainerDetailsAsync(
+        string containerId, CancellationToken ct = default) =>
+        WslcCli.InspectContainerDetailsAsync(containerId, ct);
 
     // ---- prune（SDK 3.0.1 无 prune 投影，四个全走 CLI）----
     // 注意：CLI prune 只作用于 **CLI 命名空间**（wslc 会话的 dockerd），

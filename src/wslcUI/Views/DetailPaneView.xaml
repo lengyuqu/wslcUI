@@ -64,8 +64,10 @@
                         <!-- 分区切换：一长串滚动拆成四屏，每屏一件事。
                              原先在 380px 侧栏里要滚两屏才够到「删除容器」。 -->
                         <SelectorBar x:Name="ContainerDetailTabs" Margin="0,2,0,0"
+                                     AutomationProperties.AutomationId="ContainerDetailTabs"
                                      SelectionChanged="ContainerDetailTabs_SelectionChanged">
                             <SelectorBarItem Text="概览" Tag="Overview" IsSelected="True" />
+                            <SelectorBarItem Text="诊断" Tag="Diagnostics" />
                             <SelectorBarItem Text="资源" Tag="Stats" />
                             <SelectorBarItem Text="挂载" Tag="Mounts" />
                             <SelectorBarItem Text="操作" Tag="Actions" />
@@ -121,6 +123,289 @@
                                            Text="{x:Bind ViewModel.SelectedContainer.Status, Mode=OneWay}" />
                             </Grid>
                         </StackPanel>
+                        </StackPanel>
+
+                        <!-- 诊断分区：状态卡 + 生命周期/健康 + 配置摘要 + 相关功能。
+                             值列统一用 * 列并换行/截断，窄侧栏下不与标签叠印；所有内容来自
+                             ContainerDiagnosticsViewModel 的安全白名单投影。 -->
+                        <StackPanel Spacing="10"
+                                    Visibility="{x:Bind conv:BoolConverters.ToVisibility(ViewModel.IsDetailDiagnosticsTab), Mode=OneWay}">
+                            <Grid ColumnSpacing="8">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Spacing="2">
+                                    <TextBlock Text="诊断摘要" FontSize="11.5" FontWeight="SemiBold"
+                                               Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                    <TextBlock AutomationProperties.AutomationId="DiagTargetDisplay"
+                                               Text="{x:Bind ViewModel.DiagnosticsPanel.TargetDisplay, Mode=OneWay}"
+                                               ToolTipService.ToolTip="{x:Bind ViewModel.DiagnosticsPanel.TargetTooltip, Mode=OneWay}"
+                                               FontSize="12" TextWrapping="Wrap"
+                                               Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                </StackPanel>
+                                <Button Grid.Column="1" Content="刷新诊断" VerticalAlignment="Top"
+                                        AutomationProperties.AutomationId="DiagRefreshButton"
+                                        Command="{x:Bind ViewModel.DiagnosticsPanel.RefreshDiagnosticsCommand}"
+                                        IsEnabled="{x:Bind ViewModel.DiagnosticsPanel.CanRefresh, Mode=OneWay}" />
+                            </Grid>
+
+                            <Border CornerRadius="6" Padding="12,10"
+                                    Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
+                                <StackPanel Spacing="4">
+                                    <StackPanel Orientation="Horizontal" Spacing="6">
+                                        <ProgressRing Width="16" Height="16" IsActive="{x:Bind ViewModel.DiagnosticsPanel.IsLoading, Mode=OneWay}"
+                                                      Visibility="{x:Bind conv:BoolConverters.ToVisibility(ViewModel.DiagnosticsPanel.IsLoading), Mode=OneWay}" />
+                                        <TextBlock AutomationProperties.AutomationId="DiagStateTitle"
+                                                   Text="{x:Bind ViewModel.DiagnosticsPanel.StateTitle, Mode=OneWay}"
+                                                   FontWeight="SemiBold" FontSize="13" VerticalAlignment="Center" />
+                                    </StackPanel>
+                                    <TextBlock AutomationProperties.AutomationId="DiagStateMessage"
+                                               Text="{x:Bind ViewModel.DiagnosticsPanel.StateMessage, Mode=OneWay}"
+                                               FontSize="12" TextWrapping="Wrap" LineHeight="18"
+                                               Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                    <TextBlock AutomationProperties.AutomationId="DiagCollectedAt"
+                                               Text="{x:Bind ViewModel.DiagnosticsPanel.CollectedAtText, Mode=OneWay}"
+                                               FontSize="11.5" TextWrapping="Wrap"
+                                               Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
+                                </StackPanel>
+                            </Border>
+
+                            <StackPanel Spacing="8"
+                                        Visibility="{x:Bind conv:BoolConverters.ToVisibility(ViewModel.DiagnosticsPanel.HasSnapshot), Mode=OneWay}">
+                                <StackPanel Spacing="2">
+                                    <TextBlock Text="身份与状态" FontSize="11.5" FontWeight="SemiBold"
+                                               Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                    <Grid Style="{StaticResource KvRowStyle}">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="*" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Grid.Column="0" Text="可信身份" VerticalAlignment="Top"
+                                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                        <TextBlock Grid.Column="1" AutomationProperties.AutomationId="DiagIdentity"
+                                                   HorizontalAlignment="Right" TextAlignment="Right" TextWrapping="Wrap"
+                                                   FontFamily="Consolas" FontSize="11.5"
+                                                   Text="{x:Bind ViewModel.DiagnosticsPanel.IdentityText, Mode=OneWay}" />
+                                    </Grid>
+                                    <Grid Style="{StaticResource KvRowStyle}">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="*" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Grid.Column="0" Text="运行状态" VerticalAlignment="Top"
+                                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                        <TextBlock Grid.Column="1" AutomationProperties.AutomationId="DiagSummaryStatus"
+                                                   HorizontalAlignment="Right" TextAlignment="Right" TextWrapping="Wrap"
+                                                   Text="{x:Bind ViewModel.DiagnosticsPanel.SummaryStatusText, Mode=OneWay}" />
+                                    </Grid>
+                                </StackPanel>
+
+                                <StackPanel Spacing="2">
+                                    <TextBlock Text="运行与健康" FontSize="11.5" FontWeight="SemiBold"
+                                               Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                    <Grid Style="{StaticResource KvRowStyle}">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="*" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Grid.Column="0" Text="退出码" VerticalAlignment="Top"
+                                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                        <TextBlock Grid.Column="1" AutomationProperties.AutomationId="DiagExitCode"
+                                                   HorizontalAlignment="Right" TextAlignment="Right" TextWrapping="Wrap"
+                                                   FontFamily="Consolas" FontSize="12"
+                                                   Text="{x:Bind ViewModel.DiagnosticsPanel.ExitCodeText, Mode=OneWay}" />
+                                    </Grid>
+                                    <Grid Style="{StaticResource KvRowStyle}">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="*" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Grid.Column="0" Text="开始时间" VerticalAlignment="Top"
+                                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                        <TextBlock Grid.Column="1" AutomationProperties.AutomationId="DiagStartedAt"
+                                                   HorizontalAlignment="Right" TextAlignment="Right" TextWrapping="Wrap"
+                                                   FontSize="12"
+                                                   Text="{x:Bind ViewModel.DiagnosticsPanel.StartedAtText, Mode=OneWay}" />
+                                    </Grid>
+                                    <Grid Style="{StaticResource KvRowStyle}">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="*" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Grid.Column="0" Text="结束时间" VerticalAlignment="Top"
+                                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                        <TextBlock Grid.Column="1" AutomationProperties.AutomationId="DiagFinishedAt"
+                                                   HorizontalAlignment="Right" TextAlignment="Right" TextWrapping="Wrap"
+                                                   FontSize="12"
+                                                   Text="{x:Bind ViewModel.DiagnosticsPanel.FinishedAtText, Mode=OneWay}" />
+                                    </Grid>
+                                    <Grid Style="{StaticResource KvRowStyle}">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="*" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Grid.Column="0" Text="重启次数" VerticalAlignment="Top"
+                                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                        <TextBlock Grid.Column="1" AutomationProperties.AutomationId="DiagRestartCount"
+                                                   HorizontalAlignment="Right" TextAlignment="Right" TextWrapping="Wrap"
+                                                   FontFamily="Consolas" FontSize="12"
+                                                   Text="{x:Bind ViewModel.DiagnosticsPanel.RestartCountText, Mode=OneWay}" />
+                                    </Grid>
+                                    <Grid Style="{StaticResource KvRowStyle}">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="*" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Grid.Column="0" Text="健康状态" VerticalAlignment="Top"
+                                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                        <TextBlock Grid.Column="1" AutomationProperties.AutomationId="DiagHealthStatus"
+                                                   HorizontalAlignment="Right" TextAlignment="Right" TextWrapping="Wrap"
+                                                   Text="{x:Bind ViewModel.DiagnosticsPanel.HealthStatusText, Mode=OneWay}" />
+                                    </Grid>
+                                    <Grid Style="{StaticResource KvRowStyle}">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="*" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Grid.Column="0" Text="最近检查" VerticalAlignment="Top"
+                                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                        <TextBlock Grid.Column="1" AutomationProperties.AutomationId="DiagHealthSummary"
+                                                   HorizontalAlignment="Right" TextAlignment="Right" TextWrapping="Wrap"
+                                                   FontSize="12" LineHeight="18"
+                                                   Text="{x:Bind ViewModel.DiagnosticsPanel.HealthSummaryText, Mode=OneWay}" />
+                                    </Grid>
+                                </StackPanel>
+
+                                <StackPanel Spacing="2">
+                                    <TextBlock Text="配置摘要" FontSize="11.5" FontWeight="SemiBold"
+                                               Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                    <Grid Style="{StaticResource KvRowStyle}">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="*" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Grid.Column="0" Text="镜像" VerticalAlignment="Top"
+                                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                        <TextBlock Grid.Column="1" AutomationProperties.AutomationId="DiagImage"
+                                                   HorizontalAlignment="Right" TextAlignment="Right" TextWrapping="Wrap"
+                                                   FontFamily="Consolas" FontSize="11.5"
+                                                   Text="{x:Bind ViewModel.DiagnosticsPanel.ImageText, Mode=OneWay}" />
+                                    </Grid>
+                                    <Grid Style="{StaticResource KvRowStyle}">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="*" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Grid.Column="0" Text="网络" VerticalAlignment="Top"
+                                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                        <TextBlock Grid.Column="1" AutomationProperties.AutomationId="DiagNetworks"
+                                                   HorizontalAlignment="Stretch" TextWrapping="Wrap" FontSize="12"
+                                                   Text="{x:Bind ViewModel.DiagnosticsPanel.NetworksText, Mode=OneWay}" />
+                                    </Grid>
+                                    <Grid Style="{StaticResource KvRowStyle}">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="*" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Grid.Column="0" Text="端口" VerticalAlignment="Top"
+                                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                        <TextBlock Grid.Column="1" AutomationProperties.AutomationId="DiagPorts"
+                                                   HorizontalAlignment="Stretch" TextWrapping="Wrap" FontSize="12"
+                                                   FontFamily="Consolas"
+                                                   Text="{x:Bind ViewModel.DiagnosticsPanel.PortsText, Mode=OneWay}" />
+                                    </Grid>
+                                    <Grid Style="{StaticResource KvRowStyle}">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="*" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Grid.Column="0" Text="挂载" VerticalAlignment="Top"
+                                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                        <TextBlock Grid.Column="1" AutomationProperties.AutomationId="DiagMounts"
+                                                   HorizontalAlignment="Stretch" TextWrapping="Wrap" FontSize="12"
+                                                   Text="{x:Bind ViewModel.DiagnosticsPanel.MountsText, Mode=OneWay}" />
+                                    </Grid>
+                                    <Grid Style="{StaticResource KvRowStyle}">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto" />
+                                            <ColumnDefinition Width="*" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Grid.Column="0" Text="资源限制" VerticalAlignment="Top"
+                                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                        <TextBlock Grid.Column="1" AutomationProperties.AutomationId="DiagResourceLimits"
+                                                   HorizontalAlignment="Stretch" TextWrapping="Wrap" FontSize="12"
+                                                   Text="{x:Bind ViewModel.DiagnosticsPanel.ResourceLimitsText, Mode=OneWay}" />
+                                    </Grid>
+                                </StackPanel>
+
+                                <Border CornerRadius="6" Padding="10,8"
+                                        Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                                        BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1"
+                                        Visibility="{x:Bind conv:BoolConverters.ToVisibility(ViewModel.DiagnosticsPanel.HasPartialNotice), Mode=OneWay}">
+                                    <TextBlock AutomationProperties.AutomationId="DiagPartialNotice"
+                                               Text="{x:Bind ViewModel.DiagnosticsPanel.PartialNotice, Mode=OneWay}"
+                                               FontSize="12" TextWrapping="Wrap" LineHeight="18"
+                                               Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                </Border>
+
+                                <Border CornerRadius="6" Padding="10,8"
+                                        Background="{ThemeResource StatusBusyBg}"
+                                        BorderBrush="{ThemeResource StatusBusyBd}" BorderThickness="1"
+                                        Visibility="{x:Bind conv:BoolConverters.ToVisibility(ViewModel.DiagnosticsPanel.ShowSuggestions), Mode=OneWay}">
+                                    <StackPanel Spacing="3">
+                                        <TextBlock Text="排查建议（方向，不是已确认根因）" FontSize="11.5" FontWeight="SemiBold"
+                                                   Foreground="{ThemeResource StatusBusyFg}" />
+                                        <TextBlock AutomationProperties.AutomationId="DiagSuggestions"
+                                                   Text="{x:Bind ViewModel.DiagnosticsPanel.SuggestionsText, Mode=OneWay}"
+                                                   FontSize="12" TextWrapping="Wrap" LineHeight="18"
+                                                   Foreground="{ThemeResource StatusBusyFg}" />
+                                    </StackPanel>
+                                </Border>
+                            </StackPanel>
+
+                            <StackPanel Spacing="6"
+                                        Visibility="{x:Bind conv:BoolConverters.ToVisibility(ViewModel.DiagnosticsPanel.HasRelatedTarget), Mode=OneWay}">
+                                <TextBlock Text="相关功能" FontSize="11.5" FontWeight="SemiBold"
+                                           Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                <Grid ColumnSpacing="6" RowSpacing="6">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <Grid.RowDefinitions>
+                                        <RowDefinition Height="Auto" />
+                                        <RowDefinition Height="Auto" />
+                                    </Grid.RowDefinitions>
+                                    <Button Grid.Row="0" Grid.Column="0" Content="查看日志" HorizontalAlignment="Stretch"
+                                            AutomationProperties.AutomationId="DiagViewLogsButton"
+                                            Command="{x:Bind ViewModel.ShowLogsCommand}" />
+                                    <Button Grid.Row="0" Grid.Column="1" Content="浏览文件" HorizontalAlignment="Stretch"
+                                            AutomationProperties.AutomationId="DiagBrowseFilesButton"
+                                            Click="OpenFiles_Click"
+                                            IsEnabled="{x:Bind ViewModel.CanAttachContainer, Mode=OneWay}" />
+                                    <Button Grid.Row="1" Grid.Column="0" Content="查看挂载" HorizontalAlignment="Stretch"
+                                            AutomationProperties.AutomationId="DiagMountsButton"
+                                            Click="OpenMountsTab_Click" />
+                                    <Button Grid.Row="1" Grid.Column="1" Content="查看概览" HorizontalAlignment="Stretch"
+                                            AutomationProperties.AutomationId="DiagOverviewButton"
+                                            Click="OpenOverviewTab_Click" />
+                                </Grid>
+                            </StackPanel>
+
+                            <StackPanel Spacing="4">
+                                <TextBlock Text="隐私与验证范围" FontSize="11.5" FontWeight="SemiBold"
+                                           Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                <TextBlock AutomationProperties.AutomationId="DiagPrivacyNotice"
+                                           Text="{x:Bind ViewModel.DiagnosticsPanel.PrivacyNotice}"
+                                           FontSize="11.5" TextWrapping="Wrap" LineHeight="17"
+                                           Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
+                                <TextBlock AutomationProperties.AutomationId="DiagUnverifiedNotice"
+                                           Text="{x:Bind ViewModel.DiagnosticsPanel.UnverifiedNotice}"
+                                           FontSize="11.5" TextWrapping="Wrap" LineHeight="17"
+                                           Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
+                            </StackPanel>
                         </StackPanel>
 
                         <StackPanel Spacing="8" Visibility="{x:Bind conv:BoolConverters.ToVisibility(ViewModel.IsDetailStatsTab), Mode=OneWay}">
@@ -187,7 +472,8 @@
                                    FontSize="12" Foreground="{ThemeResource TextFillColorTertiaryBrush}"
                                    Visibility="{x:Bind ViewModel.SelectedContainer.IsMountLoading, Mode=OneWay}" />
                         <StackPanel Spacing="6" Visibility="{x:Bind ViewModel.SelectedContainer.MountsFailed, Mode=OneWay}">
-                            <TextBlock Text="挂载信息读取失败，卷关联可能不完整。" FontSize="12" TextWrapping="Wrap" />
+                            <TextBlock Text="挂载信息读取失败，卷关联可能不完整；若下方仍有条目，为上次读取结果，可能已过期。"
+                                       FontSize="12" TextWrapping="Wrap" />
                             <Button Content="重试" Command="{x:Bind ViewModel.RetryContainerMountsCommand}" HorizontalAlignment="Left" />
                         </StackPanel>
                         <!-- 已查无挂载 -->

@@ -127,6 +127,35 @@ SDK 对象模型(Microsoft.WSL.Containers):
 - `LogDrawerView`（现有抽屉）提供目标名称+短 ID（完整 ID 在提示）、连接状态、最近行数 ComboBox（100/500/1000/5000）、加载历史、开始/重试跟踪、停止跟踪、自动滚动、回到底部、清空显示、当前缓冲搜索/清除、搜索匹配数、容量/暂停/诊断提示与空/错误状态。滚动由 code-behind 监听 ListView ScrollViewer：程序化滚动抑制误判；用户向上滚动或关闭自动滚动只暂停界面滚动并提示后台仍在读取/缓冲，恢复时保留容量丢弃提示；PageUp/PageDown/Home/End 键盘滚动。全部使用 `ThemeResource` 支持亮/暗主题，两行工具栏水平滚动适配窄窗口。
 - 隐私：日志内容只存在当前 UI 缓冲，默认不写入 AppLog/设置/模板/剪贴板/导出；Fake GUI 使用合成日志并检查诊断日志不含合成日志标记。
 
+## 1.4 v1.9.0 架构决策：容器详情与健康诊断
+
+### 独立诊断接口与共享 inspect
+
+- 新增 `Services/IContainerDiagnosticsClient.cs`（`InspectContainerDetailsAsync(string containerId, CancellationToken)`），不修改既有 `IWslcClient` 成员；`WslcSdkClient` 与 `FakeWslcClient` 实现，旧测试/旧后端仍走 `InspectContainerAsync` 兼容路径。未实现新接口的旧后端在诊断区显示“后端不支持”，但原有挂载关联、日志与容器操作不受影响。
+- `WslcCli.InspectContainerDetailsAsync` 只执行一次 `wslc inspect <可信 ID> --format json`（`ArgumentList` 逐参数传递），返回 `ContainerInspectSnapshot`（同时包含 `Mounts` 与安全诊断投影）。`MainViewModel` 选中容器时调用一次，通过 `InspectApplied` 事件把同一结果的 Mounts 回填旧关联；不再为诊断额外起一次 inspect，避免 N+1。旧 `WslcCli.InspectContainerAsync` / `ParseContainerInspect` 保留兼容，并补上单对象根支持。
+- `Models/ContainerDiagnostics.cs` 与 UI 解耦：`ContainerDiagnosticsState`（Idle/Loading/Success/Partial/NotConfigured/Unsupported/TargetInvalid/QueryFailed）、`ContainerHealthStatus`（Unavailable/NotConfigured/Starting/Healthy/Unhealthy/Unknown）、`DiagnosticFieldAvailability`（Available/Unavailable/Invalid）及白名单投影 `ContainerDiagnosticsSnapshot`。摘要文本/格式化在 `ContainerDiagnosticsFormat` 中，不依赖 WinUI 控件。
+
+### 白名单解析、字段证据与容错
+
+- `Services/ContainerInspectParser.cs` 接受单对象、单元素数组、缺字段、null、错误类型与未知字段；错误类型只把对应字段标为 Invalid/Unavailable，未知字段忽略，不使详情页崩溃。空输出/坏 JSON/多对象根在诊断路径抛出固定安全消息，**不携带原始输出片段**；旧挂载解析保留空输出返回空列表的宽松语义。
+- **证据边界**：真实 wslc 2.9.9 夹具只确认 `Name` 与 `Mounts[]`（Destination/Name/ReadWrite/Source/Type）；v1.9.0 新增的 `Id`、`State`（Status/Running/ExitCode/StartedAt/FinishedAt/Health）、`RestartCount`、`Config.Image`、`Config.Healthcheck.Test`、`NetworkSettings.Networks/Ports`、`HostConfig`（Memory/NanoCpus/CpuQuota/CpuPeriod/CpusetCpus/ShmSize/PidsLimit/RestartPolicy/NetworkMode）属于按 Docker 风格兼容映射的合成夹具，**尚未在真实 wslc 3.1.0 容器上逐项验证**；缺失/格式变化保守显示不可用/部分可用，不猜测数值或状态。真实只读核实只有 `wslc --version`、`inspect --help` 与空 `list -a --no-trunc`（0 容器）。
+- 健康检查区分：显式 `Config.Healthcheck.Test=["NONE"]` / `State.Health.Status="none"` 才判“未配置”；`healthy`/`unhealthy`/`starting` 映射健康/不健康/检查中；未知字符串为未知；最小夹具没有 State/Config 时为不可用。最近检查摘要只包含退出码、时间、连续失败次数与“输出原文已隐藏”，**绝不读取/存储 `Health.Log[].Output`、`State.Error`、Env、Cmd、Args、Labels、Path**。
+- 挂载摘要默认隐藏 bind 宿主 Source 路径（显示“宿主路径已隐藏”），旧挂载页仍保留原有 `ContainerMount.Source` 兼容行为；网络只取名称/IP/网关，端口只取校验过的容器端口与宿主绑定，资源限制从 HostConfig 白名单字段格式化；镜像/文本有长度上限并清理控制字符。
+
+### 刷新、缓存有效性与异步安全
+
+- `ViewModels/ContainerDiagnosticsViewModel.cs` 是独立状态机：选择容器时捕获名称 + 可信 ID，先 `ListContainersAsync` 复验唯一匹配，再 inspect，返回后再次复验；同时校验 inspect 自带 Id/Name（若存在）与目标一致。列表查询失败显示 QueryFailed（不当作不存在），目标删除/同名重建/ID 歧义/名称变化显示 TargetInvalid；不按名称回退。
+- 每次打开/刷新递增代次并取消旧 CTS；旧代次迟到结果/错误全部丢弃。手动刷新与自动刷新重叠时同样按代次有序；`ClearTarget`/`MarkTargetRemoved`/`Dispose` 取消并防止错误回填。刷新开始时清空旧诊断摘要并显示 Loading；失败后保持清空，不把旧值当当前有效。成功后记录 `CollectedAt`（显式采集时间）。
+- 缓存策略：一次选中只共享一次 inspect；主列表刷新仅在选中容器状态变化时自动刷新一次诊断（身份变化/删除则清空），其余主刷新不重复起 inspect。用户点击“刷新诊断”或挂载页“重试”时主动重新 inspect 并同时更新 Mounts。
+- 共享结果的 Mounts 处理：`MountsAvailable=true` 才替换并标记 loaded；缺失/无效/查询失败时**保留已有 Mounts 列表**但设 `MountsLoaded=false`、`MountsFailed=true`（UI 明确“若下方仍有条目，为上次读取结果，可能已过期”），卷反向映射计入未检查，不把旧挂载当当前有效。诊断字段解析失败不会抹掉已解析的 Mounts，Mounts 解析失败也不会抹掉诊断摘要。
+
+### UI 布局、隐私与测试
+
+- 沿用三栏布局，在 `Views/DetailPaneView.xaml` 现有容器详情 `SelectorBar` 增加第 5 个分区「诊断」（概览/诊断/资源/挂载/操作）：不改变列表选中/日志抽屉，直接复用身份与相关功能入口。内容为状态卡（状态标题/说明/采集时间）、身份与状态、运行与健康、配置摘要、部分可用说明、排查建议、2×2 相关功能按钮（查看日志/浏览文件/查看挂载/查看概览）与隐私/验证范围说明；所有值列显式 `Grid.Column="1"` 并使用 `*` 列 + 换行，窄侧栏不叠印；全部 `ThemeResource` 支持亮/暗主题。状态加载/错误/不支持时旧数据区隐藏；无选中容器时整个已选内容隐藏，只显示原有空态。
+- 排查建议只在确实有非零退出码或健康检查不健康时出现，文案明确“方向，不是已确认根因”，建议查看日志并核对挂载/端口/资源配置；只读，不自动重启/修复/重建/删除。
+- 隐私：诊断内容只存在于内存模型/VM；不写 AppLog、设置、模板、剪贴板、导出或自动截图；解析异常与后端失败消息固定，不含原始输出/stderr/异常原文；不提供原文查看功能。Fake GUI 使用合成数据并检查隔离 AppLog 无合成敏感标记。
+- 测试：`ContainerInspectDiagnosticsTests` 覆盖单对象/数组、缺字段/null/未知字段/坏类型、空/坏 JSON、健康各状态、退出码/时间、端口/网络/资源、敏感字段与长度边界；`ContainerDiagnosticsViewModelTests` 覆盖所有 UI 状态、加载清空、主动刷新/失败恢复、共享 Mounts 保留、A/B 迟到结果/错误、同名重建/删除/前后列表失败、刷新乱序、Clear/Dispose、状态变化自动刷新/身份失效、旧后端 Unsupported、隐私；`FakeDiagnosticsTests` 覆盖 Fake 场景/替换/日志与模板回归/环境钩子；`DetailPaneDiagnosticsXamlTests` 静态验证五分区、42 个 KvRow 双列显式列号、空态互斥、换行与无固定宽列。
+
 ## 2. 分层
 
 ```
@@ -141,6 +170,7 @@ SDK 对象模型(Microsoft.WSL.Containers):
 │ ViewModel  MVVM (CommunityToolkit.Mvvm)      │  ObservableObject / RelayCommand
 │   - MainViewModel: 壳（容器 + 导航 + 概览    │
 │     + 批量），实现 IResourceAccess           │
+│   - LogsViewModel / ContainerDiagnosticsViewModel：独立状态机/身份复验/取消回收 │
 │   - FilteredListViewModel<T> + 8 个页面级    │
 │     子 VM（镜像/网络/卷/统计/采样/维护/      │
 │     端点/构建/活动）                         │
@@ -195,7 +225,8 @@ services.AddSingleton<IWslcClient, WslcSdkClient>();   // 或 FakeWslcClient
 | 实时资源曲线 (sparkline) | ✅ 轮询自采样 | stats 不流式 → `MainViewModel` 用 `DispatcherQueueTimer` 每 3 秒取 `wslc stats -a --format json`（NDJSON，`ParseStatsJson`），按容器名攒最多 60 点；坐标换算见纯函数 `Services/SparklineGeometry.cs`。CPU / 内存各自独立成图（都按本批最大值缩放，叠加会误导读图） |
 | 容器内文件浏览 | ✅ 已用 CLI 桥接 | 列目录 `wslc exec <ctr> ls -la <path>`（`ParseDirectoryListing` 纯函数）；搬迁 `wslc container cp`。**wslc 的 cp 语义与 docker 不同**：上传目标必须是容器内已存在的目录、且不能指定目标文件名 —— 详见 AGENTS.md 第 5 节 |
 | 镜像构建 (wslc build -t) | ✅ 已用 CLI 桥接 | 走 `wslc build -t <tag> <context>`，`OutputDataReceived` 流式回传（3.1.0 SDK 仍无 Dockerfile 构建投影） |
-| 容器 inspect（挂载关联） | ✅ 已用 CLI 桥接 | `wslc inspect <name> --format json` 取 `Mounts[]`（表格里完全不可见，必须走 JSON）。3.1.0 的 `Container.Inspect()` 虽返回 JSON 字符串，但只能作用于 SDK 命名空间容器。容器被选中时**按需**异步拉取而非并入 Refresh，避免 N+1；有独立取消源防快速切换选中导致的陈旧回填 |
+| 容器 inspect（挂载关联 + v1.9.0 诊断） | ✅ 已用 CLI 桥接；新诊断字段真实输出未验证 | `wslc inspect <可信 ID> --format json` 一次共享结果：旧 `Mounts[]`（2.9.9 真机夹具确认） + v1.9.0 白名单诊断投影（其余字段为合成兼容夹具，未在真实 3.1.0 容器逐项验证）。3.1.0 的 `Container.Inspect()` 只能作用于 SDK 命名空间容器。选中时按需异步拉取而非并入 Refresh，避免 N+1；独立取消源、前后身份复验与代次防陈旧回填 |
+| 容器诊断摘要 | ✅ 实现 + 单测 + Fake GUI；真实 inspect 新字段未验收 | 详情面板第 5 分区「诊断」：状态/退出码/时间/重启/健康安全摘要/镜像/网络/端口/挂载/资源限制；区分加载中/成功/部分可用/未配置/后端不支持/目标失效/查询失败；白名单隐私策略、主动刷新与状态变化自动刷新、共享 Mounts 保留策略见 1.4 |
 | 清理（prune 容器/镜像/网络/卷） | ✅ 已用 CLI 桥接 | `wslc container\|image\|network\|volume prune -f`（**必须带 `-f`**：wslc 自 2.9.12 起默认弹交互确认，不加会让子进程永久等 stdin → UI 卡住）。**输出原样展示不解析**（回收量文案随版本/语言漂移）。只作用于 CLI 命名空间，碰不到 SDK session 资源 |
 | 磁盘占用合计 | ⚠️ 只有镜像可用 | wslc **无** `system df`；`volume list` 的 `Size` 恒为 `N/A`；容器大小只在 `list -a --size` 里以 `0B (虚拟 451MB)` 混合形态出现（刻意不采）。故卡片只给「镜像总占用」（`Services/SizeParser.cs`），容器/卷只给数量；有 SIZE 解析失败时合计前加 `≥` 表示下界 |
 | 交互式终端 (exec / attach + ConPTY) | ✅ 已实现 | `wslc exec -it <name> /bin/sh`（在容器内起新进程）或 `wslc attach <name>`（附加到运行中容器的现有前台进程），经 `Services/ConPty.cs` 的 Windows Pseudoconsole P/Invoke 给容器真 TTY。渲染是 **XTerm.NET（VT 解析 + cell 缓冲）+ 自研 WinUI 渲染层**（`Terminal/TerminalView.cs`），输入是真键盘转发（`Terminal/TerminalInputMapper.cs`），**不是** R1 的「去 ANSI 转义文本」MVP；选型依据见 `docs/TERMINAL-RENDER-DECISION.md` |
@@ -234,7 +265,7 @@ GA 后仍可能有破坏性变更,升级时先比对
 |------|------|
 | `dotnet build wslcUI.sln -c Debug` | 0 错误 0 警告（含 tools 下的 ConPtyProbe / wslcUI.Verify） |
 | `dotnet build src/wslcUI/wslcUI.csproj -p:Platform=x64 -c Release` | 0 错误 0 警告 |
-| `dotnet test tests/wslcUI.Tests/wslcUI.Tests.csproj -p:Platform=x64 -c Debug` | 全部通过（v1.8.0：**1110** 项；v1.7.0 为 1052 项，v1.6.0 为 1029 项，v1.5.1 基线 972 项） |
+| `dotnet test tests/wslcUI.Tests/wslcUI.Tests.csproj -p:Platform=x64 -c Debug` | 全部通过（v1.9.0：**1148** 项；v1.8.0 为 1110 项，v1.7.0 为 1052 项，v1.6.0 为 1029 项，v1.5.1 基线 972 项） |
 | `dotnet run --project tools/wslcUI.Verify -p:Platform=x64 -c Debug -- --read-only` | 只读探针通过；写探针/需要授权的项记 NA；不得在用户资源上运行默认 Verify |
 
 - **单元测试**覆盖：CLI 表格与 JSON 解析器（`Services/TableParserTests.cs`，以真机
@@ -244,5 +275,6 @@ GA 后仍可能有破坏性变更,升级时先比对
   `ArgumentList` 参数整体性、ConPTY 创建/交互/跨块 UTF-8、SDK 取消清理链。
   它经 `InternalsVisibleTo` 直接调用仓库内真实代码路径，而非逻辑副本。
 - **环境前置检查**：`powershell -ExecutionPolicy Bypass -File scripts\verify-env.ps1`。
-- **隔离验收**：真实容器创建/生命周期/模板后创建/日志历史与跟踪需用户明确授权的隔离环境；运行 `scripts/verify-container-isolation.ps1 -TestImage <测试镜像> -ConfirmIsolatedEnvironment`（v1.7.0/v1.8.0 交付均未执行真实写入或真实日志验收）。真实验收前不得将“Fake GUI / 只读 Verify / 帮助文本”写成真实后端通过。Fake GUI 验收：v1.8.0 使用 `scripts/gui_acceptance_v180.py`（合成日志、隔离设置/日志/模板、五个场景），截图 `docs/screenshots/v1.8.0/`；v1.7.0 使用 `scripts/gui_acceptance_v170.py`，截图 `docs/screenshots/v1.7.0/`。本轮自包含 publish 同步 17 XBF（含 `Views/LogDrawerView.xbf`）+ 2,267,464 字节合并 PRI，发布 exe 跑通 Fake 主流程。
+- **隔离验收**：真实容器创建/生命周期/模板后创建/日志历史与跟踪/真实 inspect 新字段需用户明确授权的隔离环境；运行 `scripts/verify-container-isolation.ps1 -TestImage <测试镜像> -ConfirmIsolatedEnvironment`（v1.7.0/v1.8.0/v1.9.0 交付均未执行真实写入、真实日志或真实 inspect 容器验收）。真实验收前不得将“Fake GUI / 只读 Verify / 帮助文本”写成真实后端通过。Fake GUI 验收：v1.9.0 使用 `scripts/gui_acceptance_v190.py`（合成诊断数据、隔离设置/日志/模板、覆盖各状态/目标切换/错误恢复/亮暗/窄窗口），截图 `docs/screenshots/v1.9.0/`；v1.8.0 使用 `scripts/gui_acceptance_v180.py`，截图 `docs/screenshots/v1.8.0/`；v1.7.0 使用 `scripts/gui_acceptance_v170.py`，截图 `docs/screenshots/v1.7.0/`。
 - **发布资源检查**：自包含 publish 后用 `bash scripts/sync-winui-resources.sh <build-root> <publish-dir>` 同步全部 XBF/PRI；`scripts/build-installer.sh` 已自动调用并校验必需清单。
+- **v1.9.0 发布资源实测**：自包含 publish 后同步 **17 个 XBF**（含 `Views/DetailPaneView.xbf`）与 **2,272,408 字节**合并 PRI；发布 exe 在隔离 Fake 环境通过 `scripts/gui_acceptance_v190.py` 全部 12 个场景。**未构建 Inno 安装包**。
