@@ -2,7 +2,7 @@
 
 > 日期：2026-12-23（Asia/Shanghai）  
 > 分支：`codex/v2.0.0-release-readiness`（从 `origin/main` `dbd4dc8` 创建）  
-> 状态：**发布准备完成一部分；真实后端验收与安装/升级/卸载验收未执行，v2.0.0 尚未正式发布，也未打 tag / 建 PR / 建 release / 推送。**  
+> 状态：**发布准备完成一部分；真实后端验收与安装/升级/卸载验收未执行，v2.0.0 尚未正式发布，也未打 tag / 建 PR / 建 release。** 后续：功能分支 `c8cd914` 已推送 origin，已合入 `main` `bcb9f9c` 并推送 `origin/main`。  
 > 版本号 `src/wslcUI/wslcUI.csproj` 已设为 `2.0.0`，仅代表开发分支版本。
 
 ## 1. 基线、分支与工作区
