@@ -10,20 +10,25 @@ if [ "$#" -ne 2 ]; then
   exit 2
 fi
 
-SRC="$1"
-DST="$2"
-if [ ! -f "$SRC/App.xbf" ] || [ ! -f "$SRC/wslcUI.pri" ]; then
-  echo "错误：$SRC 缺少 App.xbf / wslcUI.pri（先跑一次 x64 Release 构建）" >&2
+if [ ! -d "$1" ]; then
+  echo "错误：构建目录 $1 不存在" >&2
   exit 1
 fi
-if [ ! -d "$DST" ]; then
-  echo "错误：发布目录 $DST 不存在" >&2
+if [ ! -d "$2" ]; then
+  echo "错误：发布目录 $2 不存在" >&2
+  exit 1
+fi
+# 统一转成绝对路径：脚本后面会 cd 到构建目录，相对 DST 否则会被解析到构建目录下。
+SRC="$(cd "$1" && pwd)"
+DST="$(cd "$2" && pwd)"
+if [ ! -f "$SRC/App.xbf" ] || [ ! -f "$SRC/wslcUI.pri" ]; then
+  echo "错误：$SRC 缺少 App.xbf / wslcUI.pri（先跑一次 x64 Release 构建）" >&2
   exit 1
 fi
 
 # 只取构建根目录与 Views/ 等真实 XAML 输出；排除 RID 子目录（win-x64/win-arm64 等），
 # 那里可能残留上次 publish 的旧 XBF，不能带进发布包。
-(cd "$SRC" && find . -type f -name '*.xbf' ! -path './win-*' -print0 | while IFS= read -r -d '' f; do
+(cd "$SRC" && find . -type f -name '*.xbf' ! -path './win-*' ! -path './bin/*' -print0 | while IFS= read -r -d '' f; do
   mkdir -p "$DST/$(dirname "$f")"
   cp "$f" "$DST/$f"
 done)

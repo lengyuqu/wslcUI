@@ -71,6 +71,35 @@ SDK 对象模型(Microsoft.WSL.Containers):
 `PullImageAsync` → `CreateContainer` → `Container.Start()` → 通过
 `Process` 的事件流交互。
 
+## 1.2 v1.7.0 架构决策：容器创建配置模板
+
+### 独立模型、版本迁移与原子持久化
+
+- `Models/ContainerTemplate.cs` 定义独立于普通设置的 `ContainerTemplate`（`schemaVersion`、`id`、`name`、创建/更新时间、镜像快照、基本/端口网络/存储/环境/资源/生命周期/健康检查字段）及嵌套端口、挂载、环境变量键模型；带 `[JsonExtensionData]` 保留未知字段。`IncludeFreeText` 记录保存时是否明确包含自由文本。
+- `Services/ContainerTemplateStore.cs` 位于用户应用数据目录 `%LOCALAPPDATA%\wslcUI\templates`（`WSLCUI_TEMPLATES_DIR` 可覆盖），**每个模板一个 JSON 文件**，与 `settings.json` 分离；构造函数可注入目录与时钟，测试不触碰真实用户目录。写入使用同目录临时文件 + `Flush(flushToDisk: true)` + `File.Move`，失败时保留原文件并清理临时文件。
+- `Services/ContainerTemplateSchemaMigrator.cs`：当前 `schemaVersion=1`；v0（缺少版本、镜像可能为 `imageReference` 字符串、环境变量可能为 `environmentVariables`）迁移到 v1 时只保留环境变量键名/敏感标记并丢弃旧值；版本高于当前支持值时拒绝读取且不覆盖原文件。
+- `LoadAll` 对每个文件独立解析：损坏 JSON、无效名称、重复名称、无效 ID、未知版本只形成 `ContainerTemplateLoadIssue` 并跳过，不影响其他有效模板，也不删除/覆盖原文件。`Delete` 在删除前确认文件可解析，损坏/未知版本文件保守保留。
+- `Services/ContainerTemplateNameValidator.cs` 校验空值、长度（1～64）、控制字符与 `< > : " / \ | ? *`，并按不区分大小写判重。
+
+### 敏感字段策略与预览脱敏
+
+- **环境变量**：模板模型只有 `EnvironmentKeys`（`Key` + `IsSensitive`），没有值字段；`ContainerCreateViewModel.BuildTemplateFromForm` 也只映射键名与敏感标记。加载模板后 `ContainerEnvironmentVariable.RequiresValueEntry=true`、`ValueEntryConfirmed=false`，必须重新输入值或显式点击“使用空值”；未确认时阻止提交并显示逐行提示。`IsMasked` 在未确认前不显示成已有隐藏值。
+- **自由文本**：命令、参数、Entrypoint、标签、健康检查命令/时间参数默认不保存；保存面板提供逐次复选框“同时保存…（可能含敏感值）”，默认关闭。未勾选时存储层也会清理这些字段；加载时若 `IncludeFreeText=false` 会忽略文件中可能残留的对应字段。
+- **预览**：`ContainerCommandBuilder` 始终把全部环境变量值替换为 `KEY=••••••`（不依赖变量名猜测敏感）；命令/参数/Entrypoint/标签/健康检查命令默认替换为 `••••••`，需在预览区显式勾选“在预览中显示命令/参数等自由文本”才展示原文。实际执行始终只用 `ContainerCommandPlan.Arguments` + `ProcessStartInfo.ArgumentList`，预览字符串不回流执行。模板文件、错误消息、日志均不写入敏感值。
+- 不实现凭据管理器、秘密同步或“加密保存”；模板名称/路径/标签等字段也提示不要写凭据。
+
+### 加载复验、确认与创建链路
+
+- `Services/ContainerTemplateImageResolver.cs` 是纯逻辑复验器：模板镜像快照只作历史比较，绝不直接作为当前可信身份。加载时先刷新镜像/网络/卷/容器列表，再用当前 CLI 默认会话镜像的完整 ID/摘要做 `ImageIdentity.MatchesStrict` 复验。结果区分：匹配、未找到、仅 SDK 同名镜像/来源不可用、同引用内容身份变化、多同引用歧义、刷新查询失败；查询失败不等同于不存在。短 ID 碰撞不会被当作匹配；镜像被替换时要求用户重新选择当前镜像，后端创建前仍会再次严格复验，模板旧 ID 不构成授权。
+- 加载只恢复配置，不自动创建容器；容器名称、固定宿主机端口、网络、卷、宿主机路径须由用户点击“确认模板配置”。`CanSubmit` 同时要求：现有 `ContainerOptionsValidator` 无错误、镜像复验通过、模板来自环境变量的值已重新输入/确认、模板配置已确认、主壳不忙且未处于“结果待确认”提交锁。
+- 表单已有未保存输入（含从镜像/构建入口预填的镜像，或已加载过的模板表单）时，加载先询问“替换当前表单”或取消；取消不改动任何字段。加载后仍走现有校验器、命令预览、`TryBeginCreateOperation` 全局互斥、`ContainerCreateResult` 分类与 `RefreshAfterContainerCreationAsync` 刷新定位。
+- 后端可靠性补充：取消/失败且需要结果核对时，`_forceBlockSubmit` 阻止立即重复提交；仅刷新资源不再解除该提交锁，也不把表单误标为有未保存输入。创建成功但刷新失败仍保持成功结论并追加警告，不自动删除/不自动重试。
+
+### 模板 UI 与测试
+
+- `ContainerCreateWindow.xaml(.cs)` 顶部提供“保存为模板”/“从模板加载”入口与覆盖式模板管理面板：保存当前配置、模板列表与摘要（镜像/端口/挂载/环境变量/标签/策略/更新时间）、加载、重命名、删除（二次确认）、替换当前表单确认、错误/加载问题提示；亮/暗主题使用 `ThemeResource`，窄窗口自适应并支持 Esc 关闭/取消当前确认。加载后的模板提示、确认按钮与逐行环境变量重新输入提示位于表单醒目位置。
+- 自动化测试新增模板存储/迁移/损坏隔离/写入失败恢复/名称校验、敏感值与自由文本策略、镜像复验各状态（含短 ID 碰撞、查询失败、同引用替换、仅 SDK 来源）、加载取消/替换/修改/校验失败/正常创建、旧模板 ID 不作授权、结果不确定取消后刷新不解除提交锁；Fake GUI 脚本 `scripts/gui_acceptance_v170.py` 覆盖保存、加载、创建、重命名、删除、亮/暗主题与窄窗口，截图位于 `docs/screenshots/v1.7.0/`。
+
 ## 2. 分层
 
 ```
@@ -124,7 +153,8 @@ services.AddSingleton<IWslcClient, WslcSdkClient>();   // 或 FakeWslcClient
 |----|------|------|
 | 镜像列举 | ✅ 来源分离（v1.6.0） | `Session.GetImages()`（SDK 自身命名空间）+ `wslc images --no-trunc --digests`（CLI 默认会话）；**不按短 ID 合并**，保留所有标签/来源/完整摘要；单来源失败保留另一来源并警告（`WslcSdkClient.ListImagesDetailedAsync` / `IImageSourceAwareClient`） |
 | 默认镜像拉取 | ✅ CLI 默认会话（v1.6.0 方案 A） | `wslc pull <image>`，流式输出/不确定进度/取消终止进程树；拉取结果可直接被 GUI 创建持久化容器使用；SDK 会话镜像保留查看/删除，不自动迁移 |
-| 持久化容器创建/运行 | ✅ CLI 实现 + Fake 工作流；真实写入待隔离验收 | `wslc create` / `wslc run -d` + 唯一 `--cidfile` 获取完整 ID，`ContainerCommandBuilder` 结构化 argv，`ContainerOptionsValidator` 校验；失败/取消后重新查询，不自动删除/不自动重试 |
+| 持久化容器创建/运行 | ✅ CLI 实现 + Fake 工作流；真实写入待隔离验收 | `wslc create` / `wslc run -d` + 唯一 `--cidfile` 获取完整 ID，`ContainerCommandBuilder` 结构化 argv，`ContainerOptionsValidator` 校验；失败/取消后重新查询，不自动删除/不自动重试；v1.7.0 增加配置模板与加载复验确认 |
+| 容器创建配置模板 | ✅ 实现 + 单测 + Fake GUI；真实模板后创建待隔离验收 | 独立 `%LOCALAPPDATA%\wslcUI\templates` 单文件 JSON（可 `WSLCUI_TEMPLATES_DIR` 隔离），原子写入/迁移/损坏隔离；环境变量仅存键名，自由文本默认不存；镜像按当前 CLI 完整身份复验，不自动创建 |
 | 容器列举 | ✅ 已用 CLI 桥接 | 3.1.0 SDK 仍无 `Session.GetContainers()`，改走 `wslc list -a`（`WslcCli.cs`） |
 | 启停(按名) | ✅ 已用 CLI 桥接 | 3.1.0 有 `Session.OpenContainer` 但只能开 SDK 命名空间的容器，走 `wslc start/stop <name>` |
 | 删除容器 | ✅ 已用 CLI 桥接 | 走 `wslc rm <name>` |
@@ -177,7 +207,7 @@ GA 后仍可能有破坏性变更,升级时先比对
 |------|------|
 | `dotnet build wslcUI.sln -c Debug` | 0 错误 0 警告（含 tools 下的 ConPtyProbe / wslcUI.Verify） |
 | `dotnet build src/wslcUI/wslcUI.csproj -p:Platform=x64 -c Release` | 0 错误 0 警告 |
-| `dotnet test tests/wslcUI.Tests/wslcUI.Tests.csproj -p:Platform=x64 -c Debug` | 全部通过（v1.6.0：**1029** 项；v1.5.1 基线 972 项） |
+| `dotnet test tests/wslcUI.Tests/wslcUI.Tests.csproj -p:Platform=x64 -c Debug` | 全部通过（v1.7.0：**1052** 项；v1.6.0 为 1029 项，v1.5.1 基线 972 项） |
 | `dotnet run --project tools/wslcUI.Verify -p:Platform=x64 -c Debug -- --read-only` | 只读探针通过；写探针/需要授权的项记 NA；不得在用户资源上运行默认 Verify |
 
 - **单元测试**覆盖：CLI 表格与 JSON 解析器（`Services/TableParserTests.cs`，以真机
@@ -187,5 +217,5 @@ GA 后仍可能有破坏性变更,升级时先比对
   `ArgumentList` 参数整体性、ConPTY 创建/交互/跨块 UTF-8、SDK 取消清理链。
   它经 `InternalsVisibleTo` 直接调用仓库内真实代码路径，而非逻辑副本。
 - **环境前置检查**：`powershell -ExecutionPolicy Bypass -File scripts\verify-env.ps1`。
-- **隔离验收**：真实容器创建/生命周期需用户明确授权的隔离环境；运行 `scripts/verify-container-isolation.ps1 -TestImage <测试镜像> -ConfirmIsolatedEnvironment`（本仓库交付未执行）。真实验收前不得将“Fake GUI / 只读 Verify”写成真实后端通过。
+- **隔离验收**：真实容器创建/生命周期/模板后创建需用户明确授权的隔离环境；运行 `scripts/verify-container-isolation.ps1 -TestImage <测试镜像> -ConfirmIsolatedEnvironment`（本仓库 v1.7.0 交付仍未执行真实写入）。真实验收前不得将“Fake GUI / 只读 Verify”写成真实后端通过。Fake GUI 验收使用 `scripts/gui_acceptance_v170.py`（`WSLCUI_BACKEND=fake` + 隔离设置/日志/模板目录），截图位于 `docs/screenshots/v1.7.0/`。
 - **发布资源检查**：自包含 publish 后用 `bash scripts/sync-winui-resources.sh <build-root> <publish-dir>` 同步全部 XBF/PRI；`scripts/build-installer.sh` 已自动调用并校验必需清单。

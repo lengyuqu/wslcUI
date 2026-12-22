@@ -57,6 +57,8 @@ public partial class App : Application
 
         // Confirmation dialogs for destructive operations (delete container/image/…).
         services.AddSingleton<IDialogService, DialogService>();
+        // v1.7.0 容器配置模板：独立于 settings.json 的用户应用数据目录（可用 WSLCUI_TEMPLATES_DIR 隔离）。
+        services.AddSingleton(_ => ContainerTemplateStore.CreateDefault());
 
         services.AddSingleton<MainViewModel>();
 

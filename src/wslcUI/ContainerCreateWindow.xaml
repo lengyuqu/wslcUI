@@ -10,8 +10,9 @@
     mc:Ignorable="d"
     Title="创建容器 — wslcUI">
 
-    <Grid x:Name="Root" Background="{ThemeResource ApplicationPageBackgroundThemeBrush}">
+    <Grid x:Name="Root" Background="{ThemeResource ApplicationPageBackgroundThemeBrush}" KeyDown="Root_KeyDown">
         <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
             <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
@@ -26,15 +27,31 @@
             </Grid.ColumnDefinitions>
             <StackPanel Spacing="2">
                 <TextBlock Text="创建容器" FontSize="21" FontWeight="SemiBold" />
-                <TextBlock Text="选择镜像并配置参数；普通镜像拉取与持久化容器统一使用 wslc CLI 默认会话，可被 wslc list -a 管理。"
+                <TextBlock Text="选择镜像并配置参数，可保存/加载配置模板；普通镜像拉取与持久化容器统一使用 wslc CLI 默认会话。"
                            FontSize="12" TextWrapping="Wrap"
                            Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
             </StackPanel>
             <Button Grid.Column="1" Content="关闭" Click="Close_Click" VerticalAlignment="Top" />
         </Grid>
 
+        <!-- 模板入口 -->
+        <Grid Grid.Row="1" Margin="20,0,20,8" ColumnSpacing="10">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <TextBlock Grid.Column="0" Text="配置模板只保存可复用的非敏感配置；环境变量值永不保存。"
+                       FontSize="12" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
+                       Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+            <Button Grid.Column="1" Content="保存为模板" Command="{x:Bind ViewModel.OpenTemplatePanelCommand}"
+                    AutomationProperties.AutomationId="OpenSaveTemplateButton" />
+            <Button Grid.Column="2" Content="从模板加载" Command="{x:Bind ViewModel.OpenTemplatePanelCommand}"
+                    AutomationProperties.AutomationId="OpenLoadTemplateButton" />
+        </Grid>
+
         <!-- 镜像与名称始终可见 -->
-        <Border Grid.Row="1" Margin="20,0,20,8" Padding="14,10" CornerRadius="8"
+        <Border Grid.Row="2" Margin="20,0,20,8" Padding="14,10" CornerRadius="8"
                 Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
                 BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
             <StackPanel Spacing="8">
@@ -73,11 +90,28 @@
                 <TextBlock Text="{x:Bind ViewModel.NameError, Mode=OneWay}" FontSize="12" TextWrapping="Wrap"
                            Margin="92,0,0,0" Foreground="{ThemeResource SystemFillColorCriticalBrush}"
                            Visibility="{x:Bind conv:BoolConverters.TextToVisibility(ViewModel.NameError), Mode=OneWay}" />
+                <InfoBar IsOpen="{x:Bind ViewModel.IsTemplateNoticeOpen, Mode=TwoWay}"
+                         Title="模板已加载" Severity="Informational" IsClosable="True"
+                         Message="{x:Bind ViewModel.TemplateNotice, Mode=OneWay}" />
+                <Border Padding="10,8" CornerRadius="6" Background="{ThemeResource LogPaneBg}"
+                        BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1"
+                        Visibility="{x:Bind conv:BoolConverters.ToVisibility(ViewModel.IsTemplateConfirmationOpen), Mode=OneWay}">
+                    <Grid ColumnSpacing="10">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock Grid.Column="0" Text="{x:Bind ViewModel.TemplateConfirmationText, Mode=OneWay}"
+                                   FontSize="12" TextWrapping="Wrap" VerticalAlignment="Center" />
+                        <Button Grid.Column="1" Content="确认模板配置" VerticalAlignment="Center"
+                                Command="{x:Bind ViewModel.ConfirmTemplateConfigurationCommand}" />
+                    </Grid>
+                </Border>
             </StackPanel>
         </Border>
 
         <!-- 配置分页 -->
-        <TabView Grid.Row="2" x:Name="ConfigTabs" IsAddTabButtonVisible="False"
+        <TabView Grid.Row="3" x:Name="ConfigTabs" IsAddTabButtonVisible="False"
                  TabWidthMode="Equal" SelectedIndex="0" Margin="12,0,12,0">
             <TabViewItem Header="基本配置" IsClosable="False">
                 <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
@@ -255,29 +289,40 @@
                 <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
                     <StackPanel Padding="16,14" Spacing="12">
                         <TextBlock FontSize="12" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                                   Text="默认不持久化环境变量值，不写入设置/日志；敏感值在预览中脱敏，需显式点击“显示”查看。通过 CLI 参数传递的变量可能出现在进程命令行中，必要时请使用环境变量文件。" />
+                                   Text="环境变量值不会写入模板、设置或日志；模板加载后只恢复键名，必须重新输入或显式确认空值。预览始终隐藏全部环境变量值；敏感值需显式点击“显示”查看。通过 CLI 参数传递的变量可能出现在进程命令行中，必要时请使用环境变量文件。" />
                         <ItemsControl ItemsSource="{x:Bind ViewModel.EnvironmentVariables, Mode=OneWay}">
                             <ItemsControl.ItemTemplate>
                                 <DataTemplate x:DataType="models:ContainerEnvironmentVariable">
                                     <Grid ColumnSpacing="6" Margin="0,0,0,6">
+                                        <Grid.RowDefinitions>
+                                            <RowDefinition Height="Auto" />
+                                            <RowDefinition Height="Auto" />
+                                        </Grid.RowDefinitions>
                                         <Grid.ColumnDefinitions>
                                             <ColumnDefinition Width="180" /><ColumnDefinition Width="*" />
                                             <ColumnDefinition Width="Auto" /><ColumnDefinition Width="Auto" />
                                             <ColumnDefinition Width="Auto" /><ColumnDefinition Width="70" />
                                         </Grid.ColumnDefinitions>
-                                        <TextBox Grid.Column="0" PlaceholderText="KEY" Text="{x:Bind Key, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
-                                        <Grid Grid.Column="1">
+                                        <TextBox Grid.Row="0" Grid.Column="0" PlaceholderText="KEY" Text="{x:Bind Key, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                                        <Grid Grid.Row="0" Grid.Column="1">
                                             <TextBox Text="{x:Bind Value, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
-                                                     PlaceholderText="值（支持空值与等号）"
+                                                     PlaceholderText="{x:Bind ValuePlaceholder, Mode=OneWay}"
                                                      Visibility="{x:Bind conv:BoolConverters.InvertToVisibility(IsMasked), Mode=OneWay}" />
                                             <TextBox Text="{x:Bind MaskedValue, Mode=OneWay}" IsReadOnly="True"
                                                      Visibility="{x:Bind conv:BoolConverters.ToVisibility(IsMasked), Mode=OneWay}" />
                                         </Grid>
-                                        <ToggleButton Grid.Column="2" Content="{x:Bind RevealLabel, Mode=OneWay}"
+                                        <ToggleButton Grid.Row="0" Grid.Column="2" Content="{x:Bind RevealLabel, Mode=OneWay}"
                                                       Command="{x:Bind ToggleRevealCommand}"
                                                       Visibility="{x:Bind conv:BoolConverters.ToVisibility(IsSensitive), Mode=OneWay}" />
-                                        <CheckBox Grid.Column="3" Content="敏感" IsChecked="{x:Bind IsSensitive, Mode=TwoWay}" MinWidth="0" />
-                                        <Button Grid.Column="5" Content="删除" Click="RemoveEnvironmentVariable_Click" />
+                                        <CheckBox Grid.Row="0" Grid.Column="3" Content="敏感" IsChecked="{x:Bind IsSensitive, Mode=TwoWay}" MinWidth="0" />
+                                        <Button Grid.Row="0" Grid.Column="4" Content="使用空值"
+                                                Command="{x:Bind ConfirmEmptyValueCommand}"
+                                                Visibility="{x:Bind conv:BoolConverters.ToVisibility(CanConfirmEmptyValue), Mode=OneWay}" />
+                                        <Button Grid.Row="0" Grid.Column="5" Content="删除" Click="RemoveEnvironmentVariable_Click" />
+                                        <TextBlock Grid.Row="1" Grid.ColumnSpan="6" FontSize="11.5" TextWrapping="Wrap"
+                                                   Foreground="{ThemeResource SystemFillColorCautionBrush}"
+                                                   Text="模板未保存该环境变量的值，请重新输入；若值应为空，请点击“使用空值”确认。"
+                                                   Visibility="{x:Bind conv:BoolConverters.ToVisibility(NeedsValueAttention), Mode=OneWay}" />
                                     </Grid>
                                 </DataTemplate>
                             </ItemsControl.ItemTemplate>
@@ -430,7 +475,7 @@
         </TabView>
 
         <!-- 预览与底部操作区（始终可见） -->
-        <Border Grid.Row="3" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="0,1,0,0"
+        <Border Grid.Row="4" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="0,1,0,0"
                 Background="{ThemeResource LayerFillColorDefaultBrush}" Padding="20,10,20,14">
             <StackPanel Spacing="8">
                 <InfoBar Title="创建结果" IsOpen="{x:Bind ViewModel.IsOperationMessageOpen, Mode=TwoWay}"
@@ -467,6 +512,8 @@
                         </Border>
                         <TextBlock Text="{x:Bind ViewModel.PreviewNote, Mode=OneWay}" FontSize="11.5" TextWrapping="Wrap"
                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                        <CheckBox Content="在预览中显示命令/参数等自由文本（可能含敏感值）"
+                                  IsChecked="{x:Bind ViewModel.PreviewShowFreeText, Mode=TwoWay}" />
                     </StackPanel>
                 </Expander>
 
@@ -498,5 +545,162 @@
                 </Grid>
             </StackPanel>
         </Border>
+
+        <!-- 模板管理面板（覆盖层；亮/暗主题与窄窗口均使用 ThemeResource 和自适应布局） -->
+        <Grid Grid.RowSpan="5"
+              Visibility="{x:Bind conv:BoolConverters.ToVisibility(ViewModel.IsTemplatePanelOpen), Mode=OneWay}"
+              Background="#66000000">
+            <Border Margin="20" MaxWidth="820" HorizontalAlignment="Stretch" VerticalAlignment="Stretch"
+                    Padding="18" CornerRadius="10"
+                    Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1">
+                <Grid RowSpacing="10">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                    </Grid.RowDefinitions>
+                    <Grid Grid.Row="0" ColumnSpacing="10">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Grid.Column="0" Spacing="2">
+                            <TextBlock Text="配置模板" FontSize="19" FontWeight="SemiBold" />
+                            <TextBlock Text="模板位于用户应用数据目录的 templates 子目录；不保存环境变量值，不加密、不是凭据管理器。"
+                                       FontSize="12" TextWrapping="Wrap"
+                                       Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                        </StackPanel>
+                        <Button Grid.Column="1" Content="关闭模板面板" VerticalAlignment="Top"
+                                AutomationProperties.AutomationId="CloseTemplatePanelButton"
+                                Command="{x:Bind ViewModel.CloseTemplatePanelCommand}" />
+                    </Grid>
+
+                    <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto"
+                                  HorizontalScrollBarVisibility="Disabled">
+                        <StackPanel Spacing="12" Padding="0,0,4,0">
+                            <TextBlock Text="{x:Bind ViewModel.TemplateMessage, Mode=OneWay}" FontSize="12.5"
+                                       TextWrapping="Wrap"
+                                       Visibility="{x:Bind conv:BoolConverters.TextToVisibility(ViewModel.TemplateMessage), Mode=OneWay}" />
+                            <TextBlock Text="{x:Bind ViewModel.TemplateLoadIssues, Mode=OneWay}" FontSize="12"
+                                       TextWrapping="Wrap" Foreground="{ThemeResource SystemFillColorCautionBrush}"
+                                       Visibility="{x:Bind conv:BoolConverters.TextToVisibility(ViewModel.TemplateLoadIssues), Mode=OneWay}" />
+
+                            <!-- 保存当前配置 -->
+                            <Border Padding="12" CornerRadius="8" BorderThickness="1"
+                                    Background="{ThemeResource LogPaneBg}"
+                                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}">
+                                <StackPanel Spacing="8">
+                                    <TextBlock Text="保存当前配置为模板" FontWeight="SemiBold" />
+                                    <Grid ColumnSpacing="8">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBox x:Name="NewTemplateNameBox" Grid.Column="0"
+                                                 AutomationProperties.AutomationId="TemplateNameBox"
+                                                 PlaceholderText="模板名称（1～64 个字符，唯一）"
+                                                 Text="{x:Bind ViewModel.NewTemplateName, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                                        <Button Grid.Column="1" Content="保存当前配置为模板"
+                                                AutomationProperties.AutomationId="SaveTemplateButton"
+                                                Command="{x:Bind ViewModel.SaveCurrentAsTemplateCommand}" />
+                                    </Grid>
+                                    <TextBlock Text="{x:Bind ViewModel.TemplateNameError, Mode=OneWay}" FontSize="12"
+                                               TextWrapping="Wrap" Foreground="{ThemeResource SystemFillColorCriticalBrush}"
+                                               Visibility="{x:Bind conv:BoolConverters.TextToVisibility(ViewModel.TemplateNameError), Mode=OneWay}" />
+                                    <CheckBox IsChecked="{x:Bind ViewModel.IncludeFreeTextInTemplate, Mode=TwoWay}"
+                                              AutomationProperties.AutomationId="IncludeFreeTextCheckBox"
+                                              Content="同时保存命令、参数、Entrypoint、标签与健康检查配置（可能含敏感值）" />
+                                    <TextBlock FontSize="11.5" TextWrapping="Wrap"
+                                               Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                               Text="默认不保存上述自由文本；环境变量始终只保存键名与敏感标记，不保存值。加载后需重新输入值或显式确认空值。请勿在模板名称、镜像引用、路径或标签中写入凭据。" />
+                                </StackPanel>
+                            </Border>
+
+                            <!-- 重命名 -->
+                            <Border Padding="12" CornerRadius="8" BorderThickness="1"
+                                    Background="{ThemeResource LogPaneBg}"
+                                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
+                                    Visibility="{x:Bind conv:BoolConverters.ToVisibility(ViewModel.IsRenameOpen), Mode=OneWay}">
+                                <StackPanel Spacing="8">
+                                    <TextBlock Text="重命名模板" FontWeight="SemiBold" />
+                                    <TextBox PlaceholderText="新的模板名称"
+                                             AutomationProperties.AutomationId="RenameTemplateBox"
+                                             Text="{x:Bind ViewModel.RenameTemplateName, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                                    <TextBlock Text="{x:Bind ViewModel.RenameTemplateError, Mode=OneWay}" FontSize="12"
+                                               TextWrapping="Wrap" Foreground="{ThemeResource SystemFillColorCriticalBrush}"
+                                               Visibility="{x:Bind conv:BoolConverters.TextToVisibility(ViewModel.RenameTemplateError), Mode=OneWay}" />
+                                    <StackPanel Orientation="Horizontal" Spacing="8">
+                                        <Button Content="保存名称" Command="{x:Bind ViewModel.ConfirmRenameCommand}" />
+                                        <Button Content="取消重命名" Command="{x:Bind ViewModel.CancelRenameCommand}" />
+                                    </StackPanel>
+                                </StackPanel>
+                            </Border>
+
+                            <!-- 删除确认 -->
+                            <Border Padding="12" CornerRadius="8" BorderThickness="1"
+                                    Background="{ThemeResource LogPaneBg}"
+                                    BorderBrush="{ThemeResource SystemFillColorCriticalBrush}"
+                                    Visibility="{x:Bind conv:BoolConverters.ToVisibility(ViewModel.IsDeleteConfirmOpen), Mode=OneWay}">
+                                <StackPanel Spacing="8">
+                                    <TextBlock Text="{x:Bind ViewModel.DeleteConfirmMessage, Mode=OneWay}"
+                                               TextWrapping="Wrap" FontWeight="SemiBold" />
+                                    <StackPanel Orientation="Horizontal" Spacing="8">
+                                        <Button Content="确认删除" Command="{x:Bind ViewModel.ConfirmDeleteCommand}" />
+                                        <Button Content="取消删除" Command="{x:Bind ViewModel.CancelDeleteCommand}" />
+                                    </StackPanel>
+                                </StackPanel>
+                            </Border>
+
+                            <!-- 替换当前表单确认 -->
+                            <Border Padding="12" CornerRadius="8" BorderThickness="1"
+                                    Background="{ThemeResource LogPaneBg}"
+                                    BorderBrush="{ThemeResource SystemFillColorCautionBrush}"
+                                    Visibility="{x:Bind conv:BoolConverters.ToVisibility(ViewModel.IsLoadReplaceConfirmOpen), Mode=OneWay}">
+                                <StackPanel Spacing="8">
+                                    <TextBlock Text="{x:Bind ViewModel.LoadReplaceConfirmMessage, Mode=OneWay}"
+                                               TextWrapping="Wrap" FontWeight="SemiBold" />
+                                    <StackPanel Orientation="Horizontal" Spacing="8">
+                                        <Button Content="替换当前表单" Command="{x:Bind ViewModel.ConfirmReplaceAndLoadCommand}" />
+                                        <Button Content="取消加载" Command="{x:Bind ViewModel.CancelReplaceAndLoadCommand}" />
+                                    </StackPanel>
+                                </StackPanel>
+                            </Border>
+
+                            <!-- 模板列表 -->
+                            <TextBlock Text="已保存模板" FontWeight="SemiBold" />
+                            <TextBlock Text="暂无模板。填写模板名称并保存当前配置后，会在这里出现。"
+                                       FontSize="12" Foreground="{ThemeResource TextFillColorTertiaryBrush}"
+                                       Visibility="{x:Bind conv:BoolConverters.IsZeroToVisibility(ViewModel.Templates.Count), Mode=OneWay}" />
+                            <ItemsControl ItemsSource="{x:Bind ViewModel.Templates, Mode=OneWay}">
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate x:DataType="models:ContainerTemplate">
+                                        <Border Margin="0,0,0,8" Padding="12" CornerRadius="8" BorderThickness="1"
+                                                Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                                                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}">
+                                            <StackPanel Spacing="4">
+                                                <TextBlock Text="{x:Bind Name}" FontWeight="SemiBold" TextWrapping="Wrap" />
+                                                <TextBlock Text="{x:Bind ImageDisplay}" FontSize="12" TextWrapping="Wrap"
+                                                           Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                                <TextBlock Text="{x:Bind Summary}" FontSize="12" TextWrapping="Wrap"
+                                                           Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                                <TextBlock Text="{x:Bind PolicySummary}" FontSize="11.5" TextWrapping="Wrap"
+                                                           Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                                <TextBlock Text="{x:Bind UpdatedAtDisplay}" FontSize="11.5"
+                                                           Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
+                                                <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,4,0,0">
+                                                    <Button Content="加载" Click="LoadTemplate_Click" />
+                                                    <Button Content="重命名" Click="RenameTemplate_Click" />
+                                                    <Button Content="删除" Click="DeleteTemplate_Click" />
+                                                </StackPanel>
+                                            </StackPanel>
+                                        </Border>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                        </StackPanel>
+                    </ScrollViewer>
+                </Grid>
+            </Border>
+        </Grid>
     </Grid>
 </Window>

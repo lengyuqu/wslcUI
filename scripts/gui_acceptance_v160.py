@@ -31,6 +31,7 @@ class Session:
     def __init__(self, exe: str, env_extra: dict[str, str] | None = None, theme: str | None = None):
         self.tmp = Path(tempfile.mkdtemp(prefix="wslcui-gui-v160-"))
         (self.tmp / "logs").mkdir()
+        templates = self.tmp / "templates"
         settings = self.tmp / "settings.json"
         if theme:
             settings.write_text('{"theme": "%s"}' % theme, encoding="utf-8")
@@ -39,6 +40,7 @@ class Session:
             "WSLCUI_BACKEND": "fake",
             "WSLCUI_LOG_DIR": str(self.tmp / "logs"),
             "WSLCUI_SETTINGS_PATH": str(settings),
+            "WSLCUI_TEMPLATES_DIR": str(templates),
         })
         if env_extra:
             env.update(env_extra)
@@ -398,8 +400,9 @@ def main():
         s.click(win, "命令预览")
         s.wait(lambda: any("wslc run -d" in t for t in s.texts(win)), 5)
         assert not any("prod=1" in t for t in s.texts(win)), "预览不应泄露敏感值"
+        assert not any("abc=def" in t for t in s.texts(win)), "预览不应泄露环境变量值"
         assert any("APP_MODE=••••••" in t for t in s.texts(win)), "预览应显示脱敏值"
-        assert any("TOKEN=abc=def" in t for t in s.texts(win)), "普通环境变量应保留等号"
+        assert any("TOKEN=••••••" in t for t in s.texts(win)), "普通环境变量值也应脱敏"
         s.screenshot(win, out / "06-command-preview.png")
         # 切换预览模式为仅创建，检查预览命令变化后再切回
         preview_combos = [c for c in s.descendants(win, "ComboBox") if c.rectangle().width() > 0 and c.rectangle().top > 780]
