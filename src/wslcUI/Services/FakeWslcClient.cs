@@ -11,12 +11,27 @@ using wslcUI.Models;
 
 namespace wslcUI.Services;
 
+/// <summary>Fake 诊断可控场景（仅内存 Fake；不读取真实容器 inspect）。</summary>
+public enum FakeDiagnosticScenario
+{
+    HealthyRunning,
+    UnhealthyRunning,
+    Starting,
+    StoppedClean,
+    AbnormalExit,
+    NoHealthCheck,
+    MissingFields,
+    PartialFailure,
+    Unsupported,
+    QueryFailed,
+}
+
 /// <summary>
 /// In-memory backend for UI development without WSL installed. The resource store is
 /// instance-scoped and mutable across refreshes, so create/run/start/stop/delete flows
 /// behave like a small session instead of returning a fixed snapshot every time.
 /// </summary>
-public sealed class FakeWslcClient : IWslcClient, IImageSourceAwareClient, IContainerLogsClient
+public sealed class FakeWslcClient : IWslcClient, IImageSourceAwareClient, IContainerLogsClient, IContainerDiagnosticsClient
 {
     private const string WebContainerId = "0f1e2d3c4b5a6789abcdef0123456789abcdef0123456789abcdef0123456789";
     private const string DbContainerId = "1a2b3c4d5e6f7890abcdef0123456789abcdef0123456789abcdef0123456789";
@@ -26,6 +41,9 @@ public sealed class FakeWslcClient : IWslcClient, IImageSourceAwareClient, ICont
     private const string AlpineImageDigest = "sha256:28bd5fe8b56d1bd048e5babf5b10710ebe0bae67db86916198a6eec434943f8b";
     private const string SdkImageId = "5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d";
     private const string SdkImageDigest = "sha256:5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d";
+    private const string WebReplacementId = "9e8d7c6b5a4938271605f4e3d2c1b0a9f8e7d6c5b4a39281706f5e4d3c2b1a09";
+    private static readonly DateTimeOffset SyntheticBaseTime =
+        new(2026, 12, 22, 10, 0, 0, TimeSpan.FromHours(8));
 
     private readonly object _gate = new();
     private readonly List<ContainerInfo> _containers;
@@ -38,8 +56,16 @@ public sealed class FakeWslcClient : IWslcClient, IImageSourceAwareClient, ICont
     private readonly Dictionary<string, List<string>> _logLines = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, FakeLogFollower> _followers = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, HashSet<int>> _containerHostPorts = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, FakeDiagnosticScenario> _diagnosticScenarios = new(StringComparer.OrdinalIgnoreCase);
     private int _createCalls;
     private int _listContainersCalls;
+    private int _diagnosticCalls;
+    private bool _diagnosticFailOnceConsumed;
+    private bool _diagnosticReplaceConsumed;
+    private readonly bool _diagnosticUnsupportedFromEnv;
+    private readonly bool _diagnosticFailOnceFromEnv;
+    private readonly bool _diagnosticReplaceFromEnv;
+    private readonly TimeSpan _diagnosticDelayFromEnv;
     private TaskCompletionSource<bool> _logFollowerStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly bool _autoPlayLogs;
     private readonly int _autoPlayIntervalMs;
@@ -112,9 +138,25 @@ public sealed class FakeWslcClient : IWslcClient, IImageSourceAwareClient, ICont
                 out var seedLines) && seedLines > 0)
             _seedLines = Math.Clamp(seedLines, 1, 500);
         if (IsEnvEnabled("WSLCUI_FAKE_LOG_EMPTY")) EmptyLogs = true;
+        _diagnosticUnsupportedFromEnv = IsEnvEnabled("WSLCUI_FAKE_DIAGNOSTIC_UNSUPPORTED");
+        _diagnosticFailOnceFromEnv = IsEnvEnabled("WSLCUI_FAKE_DIAGNOSTIC_FAIL_ONCE");
+        _diagnosticReplaceFromEnv = IsEnvEnabled("WSLCUI_FAKE_DIAGNOSTIC_REPLACE_WEB");
+        if (int.TryParse(Environment.GetEnvironmentVariable("WSLCUI_FAKE_DIAGNOSTIC_DELAY_MS"),
+                out var diagnosticDelayMs) && diagnosticDelayMs > 0)
+            _diagnosticDelayFromEnv = TimeSpan.FromMilliseconds(Math.Clamp(diagnosticDelayMs, 1, 30_000));
         lock (_gate)
         {
-            foreach (var container in _containers) EnsureSeedLogsLocked(container);
+            foreach (var container in _containers)
+            {
+                EnsureSeedLogsLocked(container);
+                var envName = container.Name == "web"
+                    ? "WSLCUI_FAKE_DIAGNOSTIC_SCENARIO"
+                    : container.Name == "db" ? "WSLCUI_FAKE_DIAGNOSTIC_DB_SCENARIO" : null;
+                if (envName is not null &&
+                    Enum.TryParse<FakeDiagnosticScenario>(
+                        Environment.GetEnvironmentVariable(envName), true, out var scenario))
+                    _diagnosticScenarios[container.Id] = scenario;
+            }
         }
         // Fake 隔离 GUI 验收钩子：仅影响内存 Fake，不连接真实后端。
         if (string.Equals(Environment.GetEnvironmentVariable("WSLCUI_FAKE_FAIL_NEXT_CREATE"), "1",
@@ -171,6 +213,23 @@ public sealed class FakeWslcClient : IWslcClient, IImageSourceAwareClient, ICont
     public int ActiveLogFollowerCount
     {
         get { lock (_gate) return _followers.Count; }
+    }
+
+    // ---- deterministic hooks for diagnostics tests / Fake GUI scenarios (in-memory only) ----
+    public TaskCompletionSource<bool>? DiagnosticGate { get; set; }
+    public Exception? NextDiagnosticError { get; set; }
+    public bool FailNextDiagnostic { get; set; }
+    public TimeSpan DiagnosticDelay { get; set; }
+    public bool ReplaceOnNextDiagnostic { get; set; }
+    public int DiagnosticCalls => Volatile.Read(ref _diagnosticCalls);
+    public List<string> DiagnosticQueries { get; } = new();
+    public void SetFakeDiagnosticsScenario(string reference, FakeDiagnosticScenario scenario)
+    {
+        lock (_gate)
+        {
+            var target = FindContainerLocked(reference);
+            if (target is not null) _diagnosticScenarios[target.Id] = scenario;
+        }
     }
 
     private sealed class FakeLogFollower
@@ -646,22 +705,27 @@ public sealed class FakeWslcClient : IWslcClient, IImageSourceAwareClient, ICont
         ArgumentNullException.ThrowIfNull(replacement);
         lock (_gate)
         {
-            foreach (var old in _containers.Where(c =>
-                         string.Equals(c.Name, replacement.Name, StringComparison.OrdinalIgnoreCase)).ToList())
-            {
-                FinishFollowerLocked(old.Id, 1, "目标容器已被同名容器替换，日志跟踪结束。");
-                _containers.Remove(old);
-                _mounts.Remove(old.Name);
-                _logs.Remove(old.Name);
-                _logLines.Remove(old.Id);
-                _stats.RemoveAll(s => string.Equals(s.ContainerId, old.Id, StringComparison.OrdinalIgnoreCase));
-                _containerHostPorts.Remove(old.Id);
-            }
-            _containers.Add(replacement);
-            _mounts[replacement.Name] = new List<ContainerMount>();
-            EnsureSeedLogsLocked(replacement);
-            AddOrUpdateStatLocked(replacement);
+            ReplaceContainerSameNameLocked(replacement);
         }
+    }
+
+    private void ReplaceContainerSameNameLocked(ContainerInfo replacement)
+    {
+        foreach (var old in _containers.Where(c =>
+                     string.Equals(c.Name, replacement.Name, StringComparison.OrdinalIgnoreCase)).ToList())
+        {
+            FinishFollowerLocked(old.Id, 1, "目标容器已被同名容器替换，日志跟踪结束。");
+            _containers.Remove(old);
+            _mounts.Remove(old.Name);
+            _logs.Remove(old.Name);
+            _logLines.Remove(old.Id);
+            _stats.RemoveAll(s => string.Equals(s.ContainerId, old.Id, StringComparison.OrdinalIgnoreCase));
+            _containerHostPorts.Remove(old.Id);
+        }
+        _containers.Add(replacement);
+        _mounts[replacement.Name] = new List<ContainerMount>();
+        EnsureSeedLogsLocked(replacement);
+        AddOrUpdateStatLocked(replacement);
     }
 
     public Task<IReadOnlyList<StatInfo>> GetStatsAsync(CancellationToken ct = default)
@@ -749,6 +813,282 @@ public sealed class FakeWslcClient : IWslcClient, IImageSourceAwareClient, ICont
                 return Task.FromResult<IReadOnlyList<ContainerMount>>(mounts.ToList());
             return Task.FromResult<IReadOnlyList<ContainerMount>>(Array.Empty<ContainerMount>());
         }
+    }
+
+    // ---------------- v1.9.0 diagnostics (synthetic, in-memory only) ----------------
+
+    public async Task<ContainerInspectSnapshot> InspectContainerDetailsAsync(
+        string containerId, CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        lock (_gate)
+        {
+            _diagnosticCalls++;
+            DiagnosticQueries.Add(containerId);
+        }
+        if (DiagnosticGate is { } gate)
+            await gate.Task.WaitAsync(ct).ConfigureAwait(false);
+        var delay = DiagnosticDelay > TimeSpan.Zero ? DiagnosticDelay : _diagnosticDelayFromEnv;
+        if (delay > TimeSpan.Zero)
+            await Task.Delay(delay, ct).ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
+        if (NextDiagnosticError is { } error)
+        {
+            NextDiagnosticError = null;
+            throw error;
+        }
+        if (FailNextDiagnostic)
+        {
+            FailNextDiagnostic = false;
+            throw new InvalidOperationException("模拟读取容器诊断失败（Fake）。");
+        }
+        if (_diagnosticFailOnceFromEnv && !_diagnosticFailOnceConsumed)
+        {
+            _diagnosticFailOnceConsumed = true;
+            throw new InvalidOperationException("模拟首次读取容器诊断失败（Fake）。");
+        }
+        if (_diagnosticUnsupportedFromEnv)
+            throw new NotSupportedException("Fake 模拟当前后端不支持容器诊断。");
+
+        lock (_gate)
+        {
+            var target = FindContainerByIdLocked(containerId)
+                ?? throw new InvalidOperationException("找不到目标容器，无法读取诊断。");
+            var scenario = _diagnosticScenarios.TryGetValue(target.Id, out var configured)
+                ? configured
+                : target.IsRunning ? FakeDiagnosticScenario.HealthyRunning : FakeDiagnosticScenario.StoppedClean;
+            if (scenario == FakeDiagnosticScenario.Unsupported)
+                throw new NotSupportedException("Fake 模拟当前后端不支持容器诊断。");
+            if (scenario == FakeDiagnosticScenario.QueryFailed)
+                throw new InvalidOperationException("模拟读取容器诊断失败（Fake）。");
+
+            var mounts = scenario == FakeDiagnosticScenario.MissingFields
+                ? new List<ContainerMount>()
+                : _mounts.TryGetValue(target.Name, out var stored) ? stored.ToList() : new List<ContainerMount>();
+            var snapshot = BuildDiagnosticsSnapshot(target, scenario, mounts);
+
+            var replace = ReplaceOnNextDiagnostic || (_diagnosticReplaceFromEnv && !_diagnosticReplaceConsumed);
+            if (replace && string.Equals(target.Name, "web", StringComparison.OrdinalIgnoreCase))
+            {
+                if (_diagnosticReplaceFromEnv) _diagnosticReplaceConsumed = true;
+                else ReplaceOnNextDiagnostic = false;
+                ReplaceContainerSameNameLocked(new ContainerInfo
+                {
+                    Id = WebReplacementId,
+                    Name = target.Name,
+                    Image = target.Image,
+                    Status = target.Status,
+                    Ports = target.Ports,
+                    CreatedAt = target.CreatedAt,
+                });
+            }
+            return snapshot;
+        }
+    }
+
+    private static ContainerInspectSnapshot BuildDiagnosticsSnapshot(
+        ContainerInfo target, FakeDiagnosticScenario scenario, List<ContainerMount> mounts)
+    {
+        var started = SyntheticBaseTime.AddHours(-2);
+        var finished = SyntheticBaseTime.AddHours(-1);
+        var checkedAt = SyntheticBaseTime.AddMinutes(2);
+        var mountSummaries = ContainerInspectParser.BuildMountSummaries(mounts);
+        var baseSnapshot = new ContainerDiagnosticsSnapshot
+        {
+            TargetId = target.Id,
+            TargetName = target.Name,
+            InspectId = target.Id,
+            InspectName = target.Name,
+            Image = string.IsNullOrWhiteSpace(target.Image) ? "synthetic:latest" : target.Image,
+            NetworksAvailable = true,
+            Networks = new[]
+            {
+                new ContainerNetworkSummary { Name = "bridge", IpAddress = "172.18.0.2", Gateway = "172.18.0.1" },
+            },
+            NetworkMode = "bridge",
+            PortsAvailable = true,
+            Ports = new[]
+            {
+                new ContainerPortSummary { ContainerPort = "80/tcp", HostIp = "127.0.0.1", HostPort = "8080" },
+            },
+            MountsAvailable = true,
+            Mounts = mounts,
+            MountSummaries = mountSummaries,
+            ResourceConfigAvailable = true,
+            ResourceLimitLines = new[]
+            {
+                "内存限制：512 MiB",
+                "CPU 限制：1.5 核",
+                "共享内存：64 MiB",
+                "PID 上限：256",
+                "重启策略：失败时重启（最多 3 次）",
+            },
+            HasRecognizedFields = true,
+        };
+
+        ContainerDiagnosticsSnapshot diagnostics = scenario switch
+        {
+            FakeDiagnosticScenario.HealthyRunning => baseSnapshot with
+            {
+                IsRunning = true,
+                StateStatus = "running",
+                ExitCodeAvailability = DiagnosticFieldAvailability.Available,
+                ExitCode = 0,
+                StartedAtAvailability = DiagnosticFieldAvailability.Available,
+                StartedAt = started,
+                FinishedAtAvailability = DiagnosticFieldAvailability.Unavailable,
+                RestartCountAvailability = DiagnosticFieldAvailability.Available,
+                RestartCount = 0,
+                HealthStatus = ContainerHealthStatus.Healthy,
+                LastHealthExitCode = 0,
+                LastHealthCheckedAt = checkedAt,
+                HealthFailingStreak = 0,
+                ParsedState = ContainerDiagnosticsState.Success,
+            },
+            FakeDiagnosticScenario.UnhealthyRunning => baseSnapshot with
+            {
+                IsRunning = true,
+                StateStatus = "running",
+                ExitCodeAvailability = DiagnosticFieldAvailability.Available,
+                ExitCode = 0,
+                StartedAtAvailability = DiagnosticFieldAvailability.Available,
+                StartedAt = started,
+                FinishedAtAvailability = DiagnosticFieldAvailability.Unavailable,
+                RestartCountAvailability = DiagnosticFieldAvailability.Available,
+                RestartCount = 1,
+                HealthStatus = ContainerHealthStatus.Unhealthy,
+                LastHealthExitCode = 1,
+                LastHealthCheckedAt = checkedAt,
+                HealthFailingStreak = 2,
+                ParsedState = ContainerDiagnosticsState.Success,
+            },
+            FakeDiagnosticScenario.Starting => baseSnapshot with
+            {
+                IsRunning = true,
+                StateStatus = "running",
+                ExitCodeAvailability = DiagnosticFieldAvailability.Available,
+                ExitCode = 0,
+                StartedAtAvailability = DiagnosticFieldAvailability.Available,
+                StartedAt = started,
+                FinishedAtAvailability = DiagnosticFieldAvailability.Unavailable,
+                RestartCountAvailability = DiagnosticFieldAvailability.Available,
+                RestartCount = 0,
+                HealthStatus = ContainerHealthStatus.Starting,
+                ParsedState = ContainerDiagnosticsState.Success,
+            },
+            FakeDiagnosticScenario.NoHealthCheck => baseSnapshot with
+            {
+                IsRunning = true,
+                StateStatus = "running",
+                ExitCodeAvailability = DiagnosticFieldAvailability.Available,
+                ExitCode = 0,
+                StartedAtAvailability = DiagnosticFieldAvailability.Available,
+                StartedAt = started,
+                FinishedAtAvailability = DiagnosticFieldAvailability.Unavailable,
+                RestartCountAvailability = DiagnosticFieldAvailability.Available,
+                RestartCount = 0,
+                HealthStatus = ContainerHealthStatus.NotConfigured,
+                ParsedState = ContainerDiagnosticsState.NotConfigured,
+            },
+            FakeDiagnosticScenario.StoppedClean => baseSnapshot with
+            {
+                IsRunning = false,
+                StateStatus = "exited",
+                ExitCodeAvailability = DiagnosticFieldAvailability.Available,
+                ExitCode = 0,
+                StartedAtAvailability = DiagnosticFieldAvailability.Available,
+                StartedAt = started,
+                FinishedAtAvailability = DiagnosticFieldAvailability.Available,
+                FinishedAt = finished,
+                RestartCountAvailability = DiagnosticFieldAvailability.Available,
+                RestartCount = 0,
+                HealthStatus = ContainerHealthStatus.NotConfigured,
+                ParsedState = ContainerDiagnosticsState.NotConfigured,
+            },
+            FakeDiagnosticScenario.AbnormalExit => baseSnapshot with
+            {
+                IsRunning = false,
+                StateStatus = "exited",
+                ExitCodeAvailability = DiagnosticFieldAvailability.Available,
+                ExitCode = 137,
+                StartedAtAvailability = DiagnosticFieldAvailability.Available,
+                StartedAt = started,
+                FinishedAtAvailability = DiagnosticFieldAvailability.Available,
+                FinishedAt = finished,
+                RestartCountAvailability = DiagnosticFieldAvailability.Available,
+                RestartCount = 2,
+                HealthStatus = ContainerHealthStatus.Unhealthy,
+                LastHealthExitCode = 1,
+                LastHealthCheckedAt = checkedAt,
+                HealthFailingStreak = 3,
+                ParsedState = ContainerDiagnosticsState.Success,
+            },
+            FakeDiagnosticScenario.MissingFields => baseSnapshot with
+            {
+                IsRunning = true,
+                StateStatus = "running",
+                ExitCodeAvailability = DiagnosticFieldAvailability.Unavailable,
+                ExitCode = null,
+                StartedAtAvailability = DiagnosticFieldAvailability.Unavailable,
+                StartedAt = null,
+                FinishedAtAvailability = DiagnosticFieldAvailability.Unavailable,
+                RestartCountAvailability = DiagnosticFieldAvailability.Unavailable,
+                RestartCount = null,
+                HealthStatus = ContainerHealthStatus.Unavailable,
+                LastHealthExitCode = null,
+                LastHealthCheckedAt = null,
+                HealthFailingStreak = null,
+                Image = null,
+                NetworksAvailable = false,
+                Networks = Array.Empty<ContainerNetworkSummary>(),
+                NetworkMode = "",
+                PortsAvailable = false,
+                Ports = Array.Empty<ContainerPortSummary>(),
+                MountsAvailable = false,
+                Mounts = Array.Empty<ContainerMount>(),
+                MountSummaries = Array.Empty<string>(),
+                ResourceConfigAvailable = false,
+                ResourceLimitLines = Array.Empty<string>(),
+                MissingFields = new[]
+                {
+                    "ExitCode", "StartedAt", "RestartCount", "Health", "Image",
+                    "Networks", "Ports", "Mounts", "HostConfig",
+                },
+                InvalidFields = Array.Empty<string>(),
+                Notes = new[] { "inspect 输出缺少可识别的诊断字段，可能来自未验证的后端版本。" },
+                ParsedState = ContainerDiagnosticsState.Partial,
+            },
+            FakeDiagnosticScenario.PartialFailure => baseSnapshot with
+            {
+                IsRunning = false,
+                StateStatus = "exited",
+                ExitCodeAvailability = DiagnosticFieldAvailability.Available,
+                ExitCode = 137,
+                StartedAtAvailability = DiagnosticFieldAvailability.Available,
+                StartedAt = started,
+                FinishedAtAvailability = DiagnosticFieldAvailability.Invalid,
+                FinishedAt = null,
+                RestartCountAvailability = DiagnosticFieldAvailability.Invalid,
+                RestartCount = null,
+                HealthStatus = ContainerHealthStatus.Unavailable,
+                LastHealthExitCode = null,
+                LastHealthCheckedAt = null,
+                HealthFailingStreak = null,
+                PortsAvailable = false,
+                Ports = Array.Empty<ContainerPortSummary>(),
+                ResourceLimitLines = new[]
+                {
+                    "内存限制：不可用", "CPU 限制：1.5 核", "共享内存：64 MiB",
+                    "PID 上限：未设置", "重启策略：不自动重启",
+                },
+                MissingFields = new[] { "FinishedAt", "RestartCount", "Health", "Ports", "HostConfig.Memory" },
+                InvalidFields = new[] { "FinishedAt", "RestartCount" },
+                Notes = new[] { "部分字段类型或取值无效，已忽略，未据此猜测状态。" },
+                ParsedState = ContainerDiagnosticsState.Partial,
+            },
+            _ => baseSnapshot with { ParsedState = ContainerDiagnosticsState.Partial },
+        };
+        return new ContainerInspectSnapshot { Diagnostics = diagnostics };
     }
 
     public Task<string> PruneContainersAsync(CancellationToken ct = default)

@@ -1,9 +1,10 @@
-# wslc CLI 兼容性与目标身份矩阵（v1.8.0）
+# wslc CLI 兼容性与目标身份矩阵（v1.9.0）
 
 > 本机核实版本：`wslc 3.1.0.0`（2026-12-22，Windows；`wslc --version`、`wslc logs --help`、`wslc list -a --no-trunc` 只读执行）。**本表严格区分“帮助文本已核实 / 只读命令已核实 / 真实写入或真实日志跟踪未执行”**。
 > v1.6.0 与 v1.7.0 均未获得在用户环境进行真实容器/镜像写入测试的明确授权，因此所有 `create` / `run` / `start` / `stop` / `restart` / `rm` 等写操作均**未在真实后端执行**；不得把 Fake、命令帮助或只读 Verify 当作真实写入兼容性证据。
 > 可独立执行的隔离环境验收脚本见 `scripts/verify-container-isolation.ps1`（需用户明确授权并传入测试镜像；默认不运行）。
 > v1.8.0 日志验收状态：**未创建或修改任何真实容器**；`wslc list -a --no-trunc` 只读返回空表（0 个容器），因此真实 `wslc logs` / `wslc logs -f` 的容器行为**逐项未执行**（见第 4 节）。Fake、单测、`cmd.exe` 进程接缝与只读帮助文本不能证明真实后端行为。
+> v1.9.0 诊断验收状态：**未执行真实容器 inspect**（本机无容器，且未获创建/修改真实容器的隔离授权）；只读核实 `wslc 3.1.0.0`、`wslc inspect --help` 与空 `wslc list -a --no-trunc`。除已有 2.9.9 真机夹具的 `Name`/`Mounts[]` 外，v1.9.0 新增诊断字段均为**合成兼容夹具，尚未真机验证**（见第 5 节）。
 
 ## 1. 实际使用的 CLI 命令与选项
 
@@ -19,7 +20,7 @@
 | 启动/停止/重启 | `wslc start|stop|restart <target>` | `start`: `-a/-i`；`stop`: `-s/-t`；`restart`: `-s/-t` | 帮助已核实；v1.5.1 原有代码走名称，v1.6.0 GUI 改为捕获/传递完整 ID；**真实 ID 目标待隔离验收** |
 | 日志历史 | `wslc logs [--since <t>] [--until <t>] -n <N> <可信 ID>`（`N` 1–5000，默认 500） | `--since`、`--until`、`-n/--tail`、`-f/--follow`（帮助原文还列出 `--details`、`-t/--timestamps`，本项目未使用） | 帮助已核实（2026-12-22）；结构化参数/历史读取/取消回收有单测与 `cmd.exe` 进程接缝；**真实 `wslc logs` 历史读取（运行中/已退出/空输出/完整 ID/`-n`/`--since`/`--until`）未执行** |
 | 日志实时跟踪 | `wslc logs -n <N> -f <可信 ID>` | 同上（仅 `-f` 跟随；**未假定 Docker 的其他日志参数**） | 帮助已核实；Fake 追加/完成/失败/取消、单测与 `cmd.exe` 并发 stdout/stderr/取消回收已测；**真实 `wslc logs -f`（新增输出、主动停止、容器退出/删除、高速/UTF-8 长行、UI 切换/关窗后进程退出）未执行** |
-| inspect | `wslc inspect <object-id> --format json` | `-t/--type`、`-s/--size`、`-f/--format` | 帮助已核实；`Mounts` 解析有单测/历史真机记录；**完整 ID 待隔离验收** |
+| inspect | `wslc inspect <可信容器 ID> --format json` | `-t/--type`、`-s/--size`、`-f/--format` | 帮助已核实（2026-12-23）；历史 2.9.9 真机夹具确认 `Name`/`Mounts[]`；v1.9.0 其余诊断字段为合成夹具，**真实 inspect 新字段与完整 ID 待隔离验收** |
 | exec / attach | `wslc exec -it <target> /bin/sh`、`wslc attach <target>` | `exec`: `-d/-e/--env-file/-i/-t/-u/-w`；`attach`: 无额外选项 | 帮助已核实；本机 ConPTY 0xC0000142 问题仍待复验；**完整 ID 待隔离验收** |
 | export / kill / rm | `wslc export -o <file> <target>`、`wslc kill [-s] <target>`、`wslc rm [-f/-v] <target>` | `-o`、`-s`、`-f/-v` | 帮助已核实；**完整 ID 待隔离验收** |
 | cp | `wslc container cp <source> <target>` | `-a/-L/-q`；`<ctr>:<path>` 形式 | 帮助与历史 cp 语义已记录（上传目标必须是已存在目录）；**ID 目标待隔离验收** |
@@ -35,7 +36,7 @@
 | `stop` | 同上 | 未实测 | 推荐 | 完整 ID | 同上 |
 | `restart` | 同上 | 未实测 | 推荐 | 完整 ID | 同上 |
 | `logs` | 历史旧实现与 Fake 支持名称；v1.8.0 UI 只传捕获并复验的可信 ID（完整 ID 优先） | 未实测 | 未实测（帮助写 container-id；本机无容器） | 完整 ID；v1.8.0 历史/跟踪前按 ID 唯一匹配复验，不按名称回退 | **真实 `wslc logs` 完整 ID 目标未执行**（无授权隔离容器）；Fake/单测通过不等于真机通过 |
-| `inspect` | 帮助称名称或 ID（历史名称路径已用） | 未实测 | 推荐 | 完整 ID；`--format json` | 同上 |
+| `inspect` | 帮助称名称或 ID（历史名称路径已用） | 未实测 | 未实测（帮助写 object-id；本机无容器） | 完整 ID；`--format json`；v1.9.0 前后按列表可信 ID 复验，不按名称回退 | **真实 inspect 完整 ID 与新诊断字段未执行**；已有 2.9.9 `Mounts` 真机夹具仅证明历史字段形态 |
 | `exec` | 历史实现与 Fake 支持名称 | 未实测 | 推荐 | 完整 ID + 独立 argv | 本机 ConPTY 故障另记；**待隔离验收** |
 | `attach` | 历史实现与 Fake 支持名称 | 未实测 | 推荐 | 完整 ID | **待隔离验收** |
 | `export` | 历史实现与 Fake 支持名称 | 未实测 | 推荐 | 完整 ID | **待隔离验收** |
@@ -90,3 +91,34 @@
 1. 需要用户**明确授权**并准备可丢弃的隔离环境（不得操作用户现有容器/资源；不得执行 prune）。
 2. 只创建带唯一标识的本轮测试容器，记录创建、测试、清理结果；仅操作本轮创建并确认可信 ID 的资源，清理仅限这些资源。
 3. 在隔离容器上逐项验证：运行中与已退出历史日志、完整 ID 目标、`-n`/`--since`/`--until`/`-f` 实际行为、跟踪新增输出、主动停止、目标退出/删除、高速输出/UTF-8 长行/无末尾换行，以及 UI 切换/关窗后 `wslc.exe` 确实退出。每项单独记录结果，未执行项继续标“未执行”。
+
+## 5. v1.9.0 容器诊断字段证据与真实验收状态
+
+### 本机只读核实（2026-12-23）
+
+- `wslc --version` → `wslc 3.1.0.0`。
+- `wslc inspect --help` 实际声明：用法 `wslc inspect [选项] <object-id>...`，选项 `-t/--type`、`-s/--size`、`-f/--format`（默认缩进 JSON，`json` 为单行输出）；参数说明为“任何对象类型的名称或 ID”。本项目只使用 `inspect <可信 ID> --format json`，不传 `-t`/`-s`，不假设 Docker 全部选项语义。
+- `wslc list -a --no-trunc` 只读返回空表（0 个容器），无法观察真实 `inspect` 的容器输出；**未创建、修改、删除任何真实容器**，也未运行破坏性 Verify 模式。
+- `Verify --read-only`：**11 通过 / 0 失败 / 7 跳过**；V4（含空格目标日志参数探针）在只读模式跳过，ConPTY 预检仍为 `0xC0000142`（V5–V7 记 NA）。v1.9.0 诊断不依赖 ConPTY。
+
+### 字段证据矩阵（逐项）
+
+| 字段 / 形态 | 证据来源 | 真实验收状态 |
+|---|---|---|
+| `Name`、`Mounts[]`（`Destination`/`Name`/`ReadWrite`/`Source`/`Type`） | **真实输出夹具**：wslc 2.9.9 实测单元素数组，见 `InspectContainerJsonTests`；历史真机记录 | 2.9.9 已观察；wslc 3.1.0 完整 ID/新容器行未复验 |
+| 单对象根、单元素数组根、空 `Mounts`、缺 `Mounts`、非数组 `Mounts` | 兼容性夹具 + 旧解析测试 | 单对象根为兼容扩展，未在真实 3.1.0 验证 |
+| `Id`、`State.Status`、`State.Running`、`State.ExitCode`、`State.StartedAt`、`State.FinishedAt` | **模拟兼容夹具**（Docker 风格）；`ContainerInspectDiagnosticsTests` | **尚未真机验证** |
+| `RestartCount`（顶层，兼容 `State.RestartCount`） | **模拟兼容夹具** | **尚未真机验证** |
+| `State.Health.Status`（healthy/unhealthy/starting/none）、`FailingStreak`、`Log[].ExitCode/Start/End` | **模拟兼容夹具**；`Health.Log[].Output` 明确忽略 | **尚未真机验证** |
+| `Config.Image`（回退顶层 `Image`）、`Config.Healthcheck.Test`（含 `NONE`） | **模拟兼容夹具** | **尚未真机验证** |
+| `NetworkSettings.Networks[].IPAddress/Gateway`、`NetworkSettings.Ports`（回退 `HostConfig.PortBindings`）、`HostConfig.NetworkMode` | **模拟兼容夹具** | **尚未真机验证** |
+| `HostConfig.Memory`、`NanoCpus`（回退 `CpuQuota`/`CpuPeriod`）、`CpusetCpus`、`ShmSize`、`PidsLimit`、`RestartPolicy.Name/MaximumRetryCount` | **模拟兼容夹具** | **尚未真机验证** |
+| 环境变量、`Cmd`、`Args`、`Labels`、`Path`、`State.Error`、`Health.Log[].Output`、未知字段 | 明确**不进入**诊断模型/UI/AppLog/异常；单测断言敏感 sentinel 不存在 | 隐私策略已单测；真实输出字段存在性未验证（不依赖它们） |
+| Fake 场景（健康/不健康/检查中/无健康检查/异常退出/缺字段/部分失败/查询失败/不支持/目标替换） | `FakeWslcClient` 内存合成 + `FakeDiagnosticsTests` / Fake GUI | 仅证明 UI/状态机/解析接口；**不证明真实 wslc 输出** |
+
+### 后续真实验收条件（未执行，不得写成通过）
+
+1. 需要用户**明确授权**并准备可丢弃的隔离环境（不得操作用户现有容器；不得执行 prune）。
+2. 仅创建带唯一标识的本轮测试容器，记录创建、测试、清理结果；仅操作本轮创建并确认可信 ID 的资源，清理仅限这些资源。
+3. 在隔离容器上分别验证：运行中、正常退出、非零退出、有/无健康检查、网络/端口/挂载、CPU/内存/PID 限制；记录实际 `wslc inspect <完整 ID> --format json` 白名单字段形状（不得保存原始敏感输出/环境变量/命令参数/标签/健康输出原文到测试快照或交付物）。
+4. 逐项记录完整 ID 目标、单对象/数组形态、字段缺失/null/类型变化与解析结果；未观察到的字段继续标“未验证”，不得用 Fake/单测夹具冒充真机输出。

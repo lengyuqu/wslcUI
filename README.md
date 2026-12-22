@@ -1,6 +1,6 @@
 # wslcUI
 
-Windows 原生 UI 的 **WSL 容器 (wslc)** 管理工具。v1.6.0 起**镜像来源显式分离**：SDK Session 镜像继续可见、可删除，但普通用户的默认拉取与**持久化容器创建/运行**统一走 `wslc` CLI 默认会话（方案 A），解决 SDK 与 CLI 命名空间互相不可见导致“拉取的镜像不能直接运行”的问题。容器列举/生命周期、网络/卷 CRUD、stats、镜像构建、交互式终端继续桥接 `wslc` CLI；SDK 保留镜像查询与一次性 `RunAndCaptureAsync`。v1.7.0 在创建容器窗口加入**配置模板**（保存/加载/查看/重命名/删除），模板只保存可复用非敏感配置：**环境变量值永不写入模板**，命令/参数/Entrypoint/标签/健康检查配置默认不保存，加载后重新复验当前镜像并要求确认，不会自动创建容器。**v1.8.0 增加单容器日志查看与实时跟踪**：现有日志抽屉支持最近行数、历史加载、开始/停止跟踪、缓冲区搜索、自动滚动与暂停滚动、清空显示缓冲、容量/丢弃/截断提示；日志目标使用捕获并复验的可信 ID，重试跟踪必须由用户显式触发 —— 详见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) 与 [docs/CLI-COMPATIBILITY.md](docs/CLI-COMPATIBILITY.md)。
+Windows 原生 UI 的 **WSL 容器 (wslc)** 管理工具。v1.6.0 起**镜像来源显式分离**：SDK Session 镜像继续可见、可删除，但普通用户的默认拉取与**持久化容器创建/运行**统一走 `wslc` CLI 默认会话（方案 A），解决 SDK 与 CLI 命名空间互相不可见导致“拉取的镜像不能直接运行”的问题。容器列举/生命周期、网络/卷 CRUD、stats、镜像构建、交互式终端继续桥接 `wslc` CLI；SDK 保留镜像查询与一次性 `RunAndCaptureAsync`。v1.7.0 在创建容器窗口加入**配置模板**（保存/加载/查看/重命名/删除），模板只保存可复用非敏感配置：**环境变量值永不写入模板**，命令/参数/Entrypoint/标签/健康检查配置默认不保存，加载后重新复验当前镜像并要求确认，不会自动创建容器。**v1.8.0 增加单容器日志查看与实时跟踪**：现有日志抽屉支持最近行数、历史加载、开始/停止跟踪、缓冲区搜索、自动滚动与暂停滚动、清空显示缓冲、容量/丢弃/截断提示；日志目标使用捕获并复验的可信 ID，重试跟踪必须由用户显式触发。**v1.9.0 增加容器详情诊断摘要**：详情面板新增「诊断」分区，展示可信身份、运行状态、退出码/起止时间/重启次数/健康检查安全摘要、镜像/网络/端口/挂载/资源限制，区分加载中、成功、部分可用、未配置、后端不支持、目标失效和查询失败，并提供刷新、查看日志、浏览文件与挂载/概览入口 —— 详见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) 与 [docs/CLI-COMPATIBILITY.md](docs/CLI-COMPATIBILITY.md)。
 
 ## 定位
 
@@ -42,6 +42,7 @@ wslc 3.0.x GA 公告点名的社区项目里有两个同构 GUI 客户端。逐�
 | 容器事件实时流 | ✅ | 竞品用 `wslc events` 做了活动流 |
 | 活动流过滤 / 暂停显示 + 事件驱动自动刷新 | ✅ | 交互对齐 wslstack 事件面板 |
 | 单容器日志查看 / 实时跟踪 | ✅（Fake + 单测；真实日志跟踪未执行） | 最近行数、搜索当前缓冲区、暂停滚动≠停止跟踪、容量上限与丢弃提示、手动重试 |
+| 容器详情与健康诊断摘要 | ✅（Fake + 单测；真实 inspect 新字段未验证） | 可信 ID 复验、生命周期/健康/配置白名单摘要、状态区分、隐私脱敏、共享一次 inspect |
 | 批量操作（Select 模式） | ✅ | 容器 + **镜像批量删除** |
 | 卷 / 网络创建标签（`wslc -l`） | ✅ | 每行 `KEY=VALUE`，带校验 |
 | 拉取 / 推送 / 构建任务取消 | ✅/⚠️ | 默认 CLI 拉取、推送、构建尝试结束进程树；SDK 会话内旧拉取路径不再作为默认入口 |
@@ -119,7 +120,7 @@ bash scripts/build-installer.sh     # 产物：bin/installer/wslcUI-<版本>-set
 
 - 默认接入真实 wslc(`WslcSdkClient`)。
 - 没有 WSL 也想跑界面：设置环境变量 `WSLCUI_BACKEND=fake` 启动即可使用内存 Fake 后端（`FakeWslcClient` 现为实例状态化，支持创建/运行/状态变化/名称与端口冲突/立即退出/失败/延迟取消与 SDK 独有镜像）；Fake 模式不启动真实 `wslc events` 流，并在 `ContainerActions` 禁用真实终端/附加/文件浏览入口。
-- 完全隔离的 GUI 验收还可设置 `WSLCUI_SETTINGS_PATH`、`WSLCUI_LOG_DIR` 与 `WSLCUI_TEMPLATES_DIR` 指向临时目录。Fake 验收钩子 `WSLCUI_FAKE_FAIL_NEXT_CREATE=1`、`WSLCUI_FAKE_CREATE_DELAY_MS`、`WSLCUI_FAKE_CREATE_SURVIVES_CANCEL=1`、`WSLCUI_FAKE_EMPTY=1` 以及日志钩子 `WSLCUI_FAKE_LOG_AUTOPLAY=1`、`WSLCUI_FAKE_LOG_INTERVAL_MS`、`WSLCUI_FAKE_LOG_MAX_LINES`、`WSLCUI_FAKE_LOG_SEED_LINES`、`WSLCUI_FAKE_LOG_EMPTY=1`、`WSLCUI_FAKE_LOG_FAIL_FOLLOW=1` 仅影响内存 Fake，不连接真实后端，也不会启动真实 `wslc logs`。
+- 完全隔离的 GUI 验收还可设置 `WSLCUI_SETTINGS_PATH`、`WSLCUI_LOG_DIR` 与 `WSLCUI_TEMPLATES_DIR` 指向临时目录。Fake 验收钩子 `WSLCUI_FAKE_FAIL_NEXT_CREATE=1`、`WSLCUI_FAKE_CREATE_DELAY_MS`、`WSLCUI_FAKE_CREATE_SURVIVES_CANCEL=1`、`WSLCUI_FAKE_EMPTY=1`、日志钩子 `WSLCUI_FAKE_LOG_AUTOPLAY=1`、`WSLCUI_FAKE_LOG_INTERVAL_MS`、`WSLCUI_FAKE_LOG_MAX_LINES`、`WSLCUI_FAKE_LOG_SEED_LINES`、`WSLCUI_FAKE_LOG_EMPTY=1`、`WSLCUI_FAKE_LOG_FAIL_FOLLOW=1`，以及诊断钩子 `WSLCUI_FAKE_DIAGNOSTIC_SCENARIO`（web）、`WSLCUI_FAKE_DIAGNOSTIC_DB_SCENARIO`（db）、`WSLCUI_FAKE_DIAGNOSTIC_FAIL_ONCE=1`、`WSLCUI_FAKE_DIAGNOSTIC_UNSUPPORTED=1`、`WSLCUI_FAKE_DIAGNOSTIC_REPLACE_WEB=1`、`WSLCUI_FAKE_DIAGNOSTIC_DELAY_MS` 仅影响内存 Fake，不连接真实后端，也不会启动真实 `wslc logs` / `wslc inspect`。
 
 ### 配置模板（v1.7.0）
 
@@ -151,6 +152,18 @@ bash scripts/build-installer.sh     # 产物：bin/installer/wslcUI-<版本>-set
 - **资源回收**：主动停止等待日志任务结束（子进程已退出）；切换容器/抽屉关闭/容器删除/应用关闭（`MainViewModel.Dispose → LogsViewModel.Dispose`）取消并等待日志进程回收，回收失败时 fail-closed 禁止后续启动并提示重启应用。
 - **隐私**：日志内容只存在于当前 UI 缓冲，默认不写入 AppLog、设置、模板、剪贴板或导出文件；不自动生成真实日志截图。Fake GUI 验收仅使用合成日志并检查诊断日志不含日志内容。
 - **真实验收状态**：仅只读核实本机 `wslc 3.1.0.0` 与 `logs --help`；**未执行**真实 `wslc logs` / `-f`（运行中/已退出容器、完整 ID、`-n`/`--since`/`--until`、删除容器、高速 UTF-8 长行、UI 关闭后真实进程回收均未实测）。详见 [docs/CLI-COMPATIBILITY.md](docs/CLI-COMPATIBILITY.md)。
+
+### 容器详情与健康诊断（v1.9.0）
+
+- **入口与布局**：保留三栏布局，在现有容器详情面板新增第 5 个分区「诊断」（`SelectorBar`：概览 / 诊断 / 资源 / 挂载 / 操作）。这样不打断列表选中与日志抽屉，又能直接复用已有容器身份与相关功能入口。诊断区包含状态卡（显式显示采集时间）、身份与状态、运行与健康、配置摘要、部分可用说明、排查建议、相关功能（查看日志 / 浏览文件 / 查看挂载 / 查看概览）与隐私/验证范围说明。
+- **数据来源**：选中容器时通过独立 `IContainerDiagnosticsClient.InspectContainerDetailsAsync` 只发起一次 `wslc inspect <可信 ID> --format json`，同时产出旧 `Mounts` 关联所需挂载列表和 v1.9.0 诊断摘要，不再为诊断额外发起 N+1 查询。旧 `IWslcClient.InspectContainerAsync` 保留兼容；未实现新接口的旧后端在诊断区显示“后端不支持”，挂载兼容路径仍可用。
+- **可用字段**：运行状态、可信名称与完整 ID、退出码、开始/结束时间、重启次数、健康检查状态（未配置/检查中/健康/不健康/未知/不可用）及安全摘要（最近检查退出码、时间、连续失败次数，**不含输出原文**）、镜像、网络与 IP/网关、端口映射、挂载摘要（bind 宿主路径默认隐藏）、资源限制（内存/CPU/共享内存/PID/重启策略）。缺失、null、错误类型、未知字段或未知版本不会使页面崩溃；不可用、无效、未配置、不支持、查询失败分别显示。
+- **刷新与缓存**：`采集时间` 明确标注最近一次成功 inspect 的时间；点击「刷新诊断」会取消旧请求、清空旧摘要后重新采集。主列表刷新后，仅在当前选中容器状态变化时自动刷新一次诊断；身份变化/删除/同名重建则立即清除旧值。手动刷新与自动刷新重叠时按代次/取消令牌保证旧结果不会覆盖新结果。
+- **身份与异步安全**：查询前捕获可信完整 ID 并校验列表唯一匹配；查询返回后再次复验列表身份，且校验 inspect 返回的 `Id`/`Name`（若存在）与目标一致。A/B 快速切换、同名重建、目标删除、列表查询失败、inspect 失败、取消或关闭均不会回填旧值；不按名称回退，不把查询失败当作资源不存在。
+- **只读与建议边界**：本版本只读诊断，不自动重启、修复、重建或删除容器。非零退出码或健康检查失败时只展示可操作的排查方向（查看日志、核对挂载/端口/资源限制配置），明确标注“不代表已确认根因”。
+- **隐私策略**：解析器按白名单读取字段，环境变量、命令参数、标签、`State.Error`、完整命令行、健康检查输出原文与原始 JSON **不进入诊断模型、UI、AppLog、异常消息或持久化文件**；不提供原文查看、自动复制或导出。解析失败异常消息固定且不带原始输出片段；健康检查只展示退出码/时间/失败次数等安全摘要。测试夹具全部为合成数据，不记录真实用户路径或容器敏感 inspect。
+- **字段证据与真实验收**：真实输出/已有可靠夹具只确认 `Name` 与 `Mounts[]`（wslc 2.9.9 实测）；v1.9.0 新增的 `State`/`RestartCount`/`Config`/`NetworkSettings`/`HostConfig` 字段按 Docker 风格兼容映射与合成夹具实现，**尚未在真实 wslc 3.1.0 容器上逐项验证**。本机只读核实 `wslc 3.1.0.0` 与 `inspect --help`；当前 `list -a --no-trunc` 为 0 个容器，未执行真实 inspect，也未创建/修改/删除任何真实容器。缺失或格式变化时界面保守显示不可用/部分可用，不猜测数值或状态。详见 [docs/CLI-COMPATIBILITY.md](docs/CLI-COMPATIBILITY.md)。
+- **Fake 与验收**：`FakeWslcClient` 实现诊断接口，提供运行/停止/异常退出、健康/不健康/检查中、无健康检查、缺字段、部分失败、查询失败、不支持、目标替换等可控场景，全部为内存合成数据，不启动真实 `wslc`、事件流或终端。`scripts/gui_acceptance_v190.py` 在隔离 Fake 环境中覆盖各状态、目标切换、错误恢复、亮/暗主题、窄窗口与相关功能入口，并检查无新增 `wslc.exe` 与 AppLog 无合成敏感标记。
 
 ## 已知缺口
 
@@ -206,7 +219,7 @@ bash scripts/build-installer.sh     # 产物：bin/installer/wslcUI-<版本>-set
 - **容器内文件浏览（2026-10-02 新增）**：独立窗口 `ContainerFilesWindow`（对标 Docker Desktop 的 Container File Explorer 的**子集**：浏览 / 上传 / 下载 / 删除，不含在线编辑）。列目录走 `wslc exec <id> ls -la <path>`，搬文件走 `wslc container cp`；目标身份在异步边界复验。仅对**运行中**容器可用，ID 参数的真实后端兼容性仍待隔离环境验证。
   ⚠️ **wslc 的 `container cp` 与 docker 语义不同**（实测 2026-10-02）：上传目标**必须是容器内已存在的目录**且**不能指定目标文件名**；`cp file ctr:/tmp/new.txt` 会报 `ERROR_PATH_NOT_FOUND`，`cp - ctr:/tmp/new.txt`（stdin 形态）同理。因此 UI 只提供「上传到当前目录」，文件名沿用本地文件名。
 - 镜像构建（`wslc build -t <tag> <context>`，`WslcCli.BuildImageAsync`，逐行流式回传日志）已实现，「构建」页含上下文目录选择 + 标签 + 滚动日志。
-- 容器挂载关联（`wslc inspect <id> --format json` → `Mounts[]`，`WslcCli.InspectContainerAsync`）已实现：容器列表「卷」列 + 详情面板「挂载」区块 + 卷页的反向被引清单；选中容器时按需异步拉取而非并入主刷新（避免 N+1），并有独立取消源和身份复验防止陈旧回填。
+- 容器挂载关联与 v1.9.0 诊断（`wslc inspect <可信 ID> --format json`，`WslcCli.InspectContainerDetailsAsync` / `InspectContainerAsync`）已实现：容器列表「卷」列 + 详情面板「挂载」区块 + 卷页的反向被引清单 + 「诊断」分区；选中容器时只按需异步 inspect 一次并共享结果，不并入主刷新（避免 N+1），有独立取消源、前后身份复验与代次隔离防止陈旧回填。部分字段/挂载解析失败时保留旧 Mounts 列表但标记失败/未复核；诊断摘要清空旧值，不把旧结果当当前有效数据。新增诊断字段的真实后端证据边界见 [docs/CLI-COMPATIBILITY.md](docs/CLI-COMPATIBILITY.md)。
 - **维护页（磁盘占用 + 一键清理，2026-10-02 新增）**已实现：4 张占用卡片 + 5 条清理命令（已停止容器 / 悬空镜像 / 全部未用镜像 / 未使用网络 / 未使用卷）+ CLI 原始输出区，破坏性操作全部走确认对话框。
   ⚠️ **占用合计只覆盖镜像** —— wslc **没有** `system df` 之类的总占用命令；`wslc volume list --format json` 的 `Size` 恒为 `"N/A"`；容器大小只以 `0B (虚拟 451MB)` 这种混合形态出现在 `list -a --size`（解析脆弱，刻意不采）。因此容器/卷只显示**数量**而非体积；若某个镜像 SIZE 解析失败，合计前缀加 `≥` 明示是下界。
 - 交互式终端：`wslc exec -it <id> /bin/sh`（容器内起新进程）与 `wslc attach <id>`（附加到运行中容器的现有前台进程），经 Windows Pseudoconsole（`Services/ConPty.cs`）给容器真 TTY；渲染走 **XTerm.NET（VT 解析 + cell 缓冲）+ 自研 WinUI 渲染层**（`Terminal/TerminalView.cs`，256 色 / 真彩色 / bold / inverse / CJK 双宽），选型见 [docs/TERMINAL-RENDER-DECISION.md](docs/TERMINAL-RENDER-DECISION.md)。输入侧为**真键盘转发**（`Terminal/TerminalInputMapper.cs`：KeyDown / 字符 / 粘贴直达 PTY stdin，Ctrl/Alt 组合键自合成），非 InputBox 整行发送。名称参数曾真机联调；改用 ID 后的真实后端兼容性仍待验证。
@@ -237,7 +250,7 @@ dotnet test tests/wslcUI.Tests/wslcUI.Tests.csproj -p:Platform=x64 -c Debug
 dotnet run --project tools/wslcUI.Verify -p:Platform=x64 -c Debug -- --read-only
 ```
 
-v1.8.0 基线：单测 **1110** 项全部通过（v1.7.0 为 1052 项，v1.6.0 为 1029 项，v1.5.1 为 972 项）；Debug / x64 Release 构建均 0 错误 0 警告；只读 Verify **11 通过 / 0 失败 / 7 跳过**（ConPTY 预检仍为 `0xC0000142`，V5–V7 记 NA）。Fake 隔离 GUI 验收脚本 `scripts/gui_acceptance_v180.py` 覆盖历史加载、实时追加、搜索、暂停滚动、停止、切换容器、清空缓冲、错误/空状态、亮暗主题与窄窗口，截图见 `docs/screenshots/v1.8.0/`（全部为合成日志）；`scripts/gui_acceptance_v170.py` / `v160.py` 保留作模板与创建流程回归。自包含 publish 后同步 17 个 XBF（含 `Views/LogDrawerView.xbf`）与 2,267,464 字节合并 PRI，发布 exe 通过 Fake GUI 主流程。**真实容器日志/跟踪验收未执行**（无明确隔离环境授权；当前环境无容器）；真实容器创建/持久化/模板后创建同样未执行。独立真实后端验收脚本仍为 `scripts/verify-container-isolation.ps1`（默认拒绝运行）。本轮只读 Verify 不写容器/镜像。
+v1.9.0 基线：单测 **1148** 项全部通过（v1.8.0 为 1110 项，v1.7.0 为 1052 项，v1.6.0 为 1029 项，v1.5.1 为 972 项）；Debug / x64 Release 构建均 0 错误 0 警告；只读 Verify **11 通过 / 0 失败 / 7 跳过**（ConPTY 预检仍为 `0xC0000142`，V5–V7 记 NA）。Fake 隔离 GUI 验收脚本 `scripts/gui_acceptance_v190.py` 覆盖诊断加载/成功/部分可用/未配置/后端不支持/目标失效/查询失败与恢复、运行中/已停止/异常退出/健康与不健康/无健康检查、目标切换、亮暗主题、窄窗口与日志/挂载入口，12 个场景全部通过，截图见 `docs/screenshots/v1.9.0/`（全部为合成数据，19 张）；`scripts/gui_acceptance_v180.py` / `v170.py` / `v160.py` 保留作日志/模板/创建流程回归。自包含 publish 后同步 **17 个 XBF**（含 `Views/DetailPaneView.xbf`）与 **2,272,408 字节**合并 PRI，发布 exe 在 Fake 隔离环境跑通 v190 全部 12 场景；**未构建 Inno 安装包**。**真实容器 inspect 新字段、真实日志/跟踪与真实创建验收未执行**（无明确隔离环境授权；当前环境无容器）。独立真实后端验收脚本仍为 `scripts/verify-container-isolation.ps1`（默认拒绝运行）。本轮只读 Verify 不写容器/镜像。
 
 环境前置自检：`powershell -ExecutionPolicy Bypass -File scripts\verify-env.ps1`。
 质量门与覆盖范围详见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) 第 7 节。
@@ -262,6 +275,7 @@ wslcUI/
 │   ├── gui_acceptance_v160.py    # Fake 隔离 GUI 验收（需 pywinauto/Pillow）
 │   ├── gui_acceptance_v170.py    # v1.7.0 模板主流程/亮暗主题/窄窗口 Fake GUI 验收
 │   ├── gui_acceptance_v180.py    # v1.8.0 日志抽屉 Fake GUI 验收（合成日志/隔离环境）
+│   ├── gui_acceptance_v190.py    # v1.9.0 诊断分区/各状态/错误恢复/亮暗/窄窗口 Fake GUI 验收（合成数据）
 │   └── verify-container-isolation.ps1 # 隔离环境真实后端验收（默认拒绝，交付未执行）
 ├── src/wslcUI/
 │   ├── wslcUI.csproj
@@ -272,13 +286,13 @@ wslcUI/
 │   │   ├── DashboardView.xaml(.cs)   # 概览（默认首屏：计数卡 + 引擎健康 + 性能表）
 │   │   ├── ContainersView / ImagesView / NetworksView / VolumesView / StatsView
 │   │   ├── BuildView / MaintenanceView / EndpointsView / EventsView
-│   │   ├── DetailPaneView.xaml(.cs)  # 详情面板（容器四 Tab：概览/资源/挂载/操作）
+│   │   ├── DetailPaneView.xaml(.cs)  # 详情面板（容器五 Tab：概览/诊断/资源/挂载/操作）
 │   │   └── LogDrawerView.xaml(.cs)   # 日志抽屉（历史/跟踪/搜索/暂停滚动/清空/容量提示）
 │   ├── TerminalWindow.xaml(.cs)  # 交互式终端窗口（exec / attach）
 │   ├── ContainerFilesWindow.xaml(.cs) # 容器内文件浏览窗口（浏览/上传/下载/删除）
 │   ├── Program.cs                # WinUI 3 入口（Windows App SDK 2.4 bootstrap）
 │   ├── app.manifest
-│   ├── Models/                   # ContainerInfo / ContainerCreateOptions / ContainerCreateResult / ContainerTemplate（v1.7.0，仅保存环境变量键名） / ContainerLogQuery/LogLine/日志事件（v1.8.0） / ContainerPortMapping / ContainerVolumeMapping / ContainerEnvironmentVariable / ImageInfo (+SourceKind/Session/完整Id/Digest/Identity) / ImageSourceKind / ImageListResult / 其它既有模型
+│   ├── Models/                   # ContainerInfo / ContainerCreateOptions / ContainerCreateResult / ContainerTemplate（v1.7.0，仅保存环境变量键名） / ContainerLogQuery/LogLine/日志事件（v1.8.0） / ContainerDiagnostics/ContainerInspectSnapshot/诊断状态枚举（v1.9.0） / ContainerPortMapping / ContainerVolumeMapping / ContainerEnvironmentVariable / ImageInfo (+SourceKind/Session/完整Id/Digest/Identity) / ImageSourceKind / ImageListResult / 其它既有模型
 │   ├── Converters/
 │   ├── Services/
 │   │   ├── IWslcClient.cs        # 后端抽象（适配器接口）
@@ -287,7 +301,9 @@ wslcUI/
 │   │   ├── WslcCli.cs            # CLI 桥接 + 表格/JSON 解析器 + 错误码中文映射
 │   │   ├── WslcCli.Logs.cs       # v1.8.0 日志结构化参数/历史读取/并发 stdout+stderr 实时跟踪/回收
 │   │   ├── WslcCli.ContainerRun.cs # CLI 默认拉取 + create/run -d + cidfile/结果核对
+│   │   ├── ContainerInspectParser.cs # v1.9.0 inspect 白名单解析（单对象/数组、缺字段/坏类型容错、隐私过滤）
 │   │   ├── IContainerLogsClient.cs # 独立日志能力接口（不破坏既有 IWslcClient 实现）
+│   │   ├── IContainerDiagnosticsClient.cs # 独立诊断能力接口（共享一次 inspect 返回 Mounts + 安全诊断模型）
 │   │   ├── LogLineDecoder.cs     # 有状态 UTF-8/换行/不完整末行/超长行解码器
 │   │   ├── LogBuffer.cs          # 有界 LogBuffer + BoundedLogQueue（丢最旧并计数）
 │   │   ├── LogUiScheduler.cs     # UI 批量刷新调度（100ms 合并；测试可手动）
@@ -322,6 +338,7 @@ wslcUI/
 │       ├── BuildViewModel.cs       # 构建（目录选择 + 输出流）
 │       ├── ActivityViewModel.cs    # events 实时流
 │       ├── LogsViewModel.cs        # v1.8.0 日志状态机/身份复验/搜索/暂停滚动/容量/取消回收
+│       ├── ContainerDiagnosticsViewModel.cs # v1.9.0 诊断状态机/刷新与过期/身份复验/安全展示文本
 │       └── VolumeReverseMapping.cs # 卷 → 容器反转映射（纯函数，可单测）
 ├── tests/wslcUI.Tests/           # xUnit 单测；TestData/*.vt 为真实 VT 流夹具
 └── tools/

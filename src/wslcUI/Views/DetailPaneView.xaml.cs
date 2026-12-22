@@ -27,7 +27,7 @@ public sealed partial class DetailPaneView : UserControl
     }
 
     /// <summary>
-    /// 容器详情的分区切换。Tag 是四个固定字符串（Overview / Stats / Mounts / Actions），
+    /// 容器详情的分区切换。Tag 是五个固定字符串（Overview / Diagnostics / Stats / Mounts / Actions），
     /// 未知值由 VM 回落到「概览」。
     ///
     /// <para>
@@ -57,6 +57,20 @@ public sealed partial class DetailPaneView : UserControl
     {
         if (!ViewModel.CanAttachContainer || ViewModel.SelectedContainer is not { } target) return;
         ContainerActions.OpenFiles(ViewModel, target);
+    }
+
+    private void OpenMountsTab_Click(object sender, RoutedEventArgs e) =>
+        SelectContainerDetailTab("Mounts");
+
+    private void OpenOverviewTab_Click(object sender, RoutedEventArgs e) =>
+        SelectContainerDetailTab("Overview");
+
+    private void SelectContainerDetailTab(string tag)
+    {
+        var item = ContainerDetailTabs.Items
+            .OfType<SelectorBarItem>()
+            .FirstOrDefault(i => string.Equals(i.Tag as string, tag, StringComparison.Ordinal));
+        if (item is not null) ContainerDetailTabs.SelectedItem = item;
     }
 
     private void NavigateToStatsContainer_Click(object sender, RoutedEventArgs e)

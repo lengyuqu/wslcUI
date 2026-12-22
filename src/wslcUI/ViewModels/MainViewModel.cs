@@ -383,6 +383,7 @@ public partial class MainViewModel : ObservableObject, IDisposable, IResourceAcc
     // 用四个独立 bool 而不是一个枚举索引：x:Bind 不能直接比较枚举值，
     // 加转换器反而绕；四个 bool 每个都能直接 ToVisibility。
     [ObservableProperty] public partial bool IsDetailOverviewTab { get; set; } = true;
+    [ObservableProperty] public partial bool IsDetailDiagnosticsTab { get; set; }
     [ObservableProperty] public partial bool IsDetailStatsTab { get; set; }
     [ObservableProperty] public partial bool IsDetailMountsTab { get; set; }
     [ObservableProperty] public partial bool IsDetailActionsTab { get; set; }
@@ -394,6 +395,7 @@ public partial class MainViewModel : ObservableObject, IDisposable, IResourceAcc
     public void SelectContainerDetailTab(string? tag)
     {
         IsDetailOverviewTab = tag is null or "Overview";
+        IsDetailDiagnosticsTab = tag == "Diagnostics";
         IsDetailStatsTab = tag == "Stats";
         IsDetailMountsTab = tag == "Mounts";
         IsDetailActionsTab = tag == "Actions";
@@ -437,6 +439,9 @@ public partial class MainViewModel : ObservableObject, IDisposable, IResourceAcc
 
     /// <summary>v1.8.0 日志抽屉的完整状态机（历史/跟踪/搜索/缓冲/容量提示）。</summary>
     public LogsViewModel LogsPanel { get; }
+
+    /// <summary>v1.9.0 容器详情诊断摘要（共享一次 inspect，独立于 UI 控件）。</summary>
+    public ContainerDiagnosticsViewModel DiagnosticsPanel { get; }
 
     // ---------------- IResourceAccess 实现（供页面级子 VM 使用）----------------
     // 显式实现而不是直接把属性类型改宽：接口实现要求返回类型**精确匹配**，
@@ -487,6 +492,9 @@ public partial class MainViewModel : ObservableObject, IDisposable, IResourceAcc
         _dialogs = dialogs;
         LogsPanel = new LogsViewModel(client, logUiScheduler);
         LogsPanel.StatusRequested += (_, text) => Status = text;
+        DiagnosticsPanel = new ContainerDiagnosticsViewModel(client);
+        DiagnosticsPanel.StatusRequested += (_, text) => Status = text;
+        DiagnosticsPanel.InspectApplied += OnDiagnosticsInspectApplied;
 
         // 活动页子 VM：只把它需要的三件事接回来，其余自理。
         Activity = new ActivityViewModel();
@@ -665,7 +673,22 @@ public partial class MainViewModel : ObservableObject, IDisposable, IResourceAcc
         _inspectCts?.Dispose();
         _inspectCts = null;
 
-        if (value is not null && !value.MountsLoaded) RequestInspect(value);
+        if (removed)
+        {
+            DiagnosticsPanel.MarkTargetRemoved();
+        }
+        else if (value is null)
+        {
+            DiagnosticsPanel.ClearTarget();
+        }
+        else
+        {
+            _ = DiagnosticsPanel.OpenTargetAsync(value);
+        }
+
+        if (_client is not IContainerDiagnosticsClient &&
+            value is not null && !value.MountsLoaded)
+            RequestInspect(value);
     }
 
     private bool IsLiveSelected(ContainerInfo target) =>
@@ -693,7 +716,36 @@ public partial class MainViewModel : ObservableObject, IDisposable, IResourceAcc
     [RelayCommand]
     private void RetryContainerMounts()
     {
-        if (SelectedContainer is { MountsLoaded: false } target) RequestInspect(target);
+        if (SelectedContainer is not { } target) return;
+        if (_client is IContainerDiagnosticsClient)
+        {
+            if (DiagnosticsPanel.CanRefresh)
+            {
+                target.MountsFailed = false;
+                _ = DiagnosticsPanel.RefreshAsync();
+            }
+            return;
+        }
+        if (!target.MountsLoaded) RequestInspect(target);
+    }
+
+    private void OnDiagnosticsInspectApplied(object? sender, ContainerInspectAppliedEventArgs e)
+    {
+        if (_disposed || !ReferenceEquals(e.Target, SelectedContainer)) return;
+        if (e.Snapshot is { MountsAvailable: true } snapshot)
+        {
+            e.Target.Mounts = snapshot.Mounts;
+            e.Target.MountsFailed = false;
+            e.Target.MountsLoaded = true;
+        }
+        else
+        {
+            // 部分字段/挂载解析失败或查询失败时保留旧 Mounts 列表，但显式标为失败/未复核，
+            // 不让旧值继续作为当前有效挂载参与卷关联。
+            e.Target.MountsLoaded = false;
+            e.Target.MountsFailed = true;
+        }
+        VolumePage.RecomputeUsedBy(VolumePage.SelectedItem);
     }
 
     /// <summary>
@@ -1359,6 +1411,8 @@ public partial class MainViewModel : ObservableObject, IDisposable, IResourceAcc
         // 容器状态是就地合并的（实例不变），OnSelectedContainerChanged 不会触发；
         // 不补这一下，刷新后「附加 / 浏览文件」会停留在旧状态。
         RecomputeCanStates();
+        // 当前选中容器的运行状态变化时刷新诊断；身份失效则清空旧值。
+        DiagnosticsPanel.OnContainerListUpdated(SelectedContainer);
 
         // 卷页在当前可见时，新一次 Refresh 容器列表可能改写 Mounts；
         // 重新扫一次确保反向映射不陈旧。
@@ -2102,5 +2156,6 @@ public partial class MainViewModel : ObservableObject, IDisposable, IResourceAcc
         CancelLogs();
         _selectedContainerRemoved = false;
         LogsPanel.Dispose();
+        DiagnosticsPanel.Dispose();
     }
 }
