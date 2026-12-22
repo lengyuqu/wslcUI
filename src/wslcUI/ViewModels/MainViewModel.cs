@@ -48,6 +48,7 @@ public partial class MainViewModel : ObservableObject, IDisposable, IResourceAcc
     private long _inspectGeneration;
     private CancellationTokenSource? _logsCts;
     private long _logsGeneration;
+    private bool _selectedContainerRemoved;
     private long _containerGeneration;
     private long _statsRequestGeneration;
     private int _unverifiedStatsCount;
@@ -434,6 +435,9 @@ public partial class MainViewModel : ObservableObject, IDisposable, IResourceAcc
     [ObservableProperty] public partial string LogTarget { get; set; } = "";
     [ObservableProperty] public partial ElementTheme Theme { get; set; } = ElementTheme.Default;
 
+    /// <summary>v1.8.0 日志抽屉的完整状态机（历史/跟踪/搜索/缓冲/容量提示）。</summary>
+    public LogsViewModel LogsPanel { get; }
+
     // ---------------- IResourceAccess 实现（供页面级子 VM 使用）----------------
     // 显式实现而不是直接把属性类型改宽：接口实现要求返回类型**精确匹配**，
     // 而 ObservableCollection<T> 虽然实现了 IReadOnlyList<T>，属性声明类型仍不同。
@@ -473,9 +477,16 @@ public partial class MainViewModel : ObservableObject, IDisposable, IResourceAcc
     };
 
     public MainViewModel(IWslcClient client, IDialogService? dialogs = null)
+        : this(client, dialogs, null)
+    {
+    }
+
+    internal MainViewModel(IWslcClient client, IDialogService? dialogs, ILogUiScheduler? logUiScheduler)
     {
         _client = client;
         _dialogs = dialogs;
+        LogsPanel = new LogsViewModel(client, logUiScheduler);
+        LogsPanel.StatusRequested += (_, text) => Status = text;
 
         // 活动页子 VM：只把它需要的三件事接回来，其余自理。
         Activity = new ActivityViewModel();
@@ -619,11 +630,30 @@ public partial class MainViewModel : ObservableObject, IDisposable, IResourceAcc
 
     partial void OnSelectedContainerChanged(ContainerInfo? value)
     {
+        var removed = _selectedContainerRemoved;
+        _selectedContainerRemoved = false;
         HasSelectedContainer = value is not null;
         LogTarget = value?.Name ?? "";
-        Logs = "";
-        CancelLogs();
-        if (IsLogPaneOpen && value is not null) RequestLogs(value);
+        if (_client is IContainerLogsClient)
+        {
+            // 新日志能力：完整状态机在 LogsPanel；旧 Logs 字段仅保留给兼容测试/旧后端。
+            Logs = "";
+            CancelLogs();
+            if (removed) _ = LogsPanel.MarkTargetRemovedAsync();
+            else if (IsLogPaneOpen && value is not null) _ = LogsPanel.OpenTargetAsync(value);
+            else _ = LogsPanel.CloseAsync();
+        }
+        else
+        {
+            Logs = "";
+            CancelLogs();
+            if (IsLogPaneOpen && value is not null)
+            {
+                RequestLogs(value);
+                LogsPanel.SetUnsupportedTarget(value);
+            }
+            else LogsPanel.SetUnsupportedTarget(null);
+        }
         RecomputeCanStates();
         // 曲线目标在没选中 stats 行时回退到容器列表的选中项，所以这里也要跟一次。
         RebuildSparklineTarget();
@@ -1274,7 +1304,11 @@ public partial class MainViewModel : ObservableObject, IDisposable, IResourceAcc
         if (invalidNames.Count > 0)
         {
             _containerGeneration++;
-            if (SelectedContainer is not null && removed.Contains(SelectedContainer)) SelectedContainer = null;
+            if (SelectedContainer is not null && removed.Contains(SelectedContainer))
+            {
+                _selectedContainerRemoved = true;
+                SelectedContainer = null;
+            }
 
             // 先从视图移除旧引用，让 ListView 同步清理 SelectedItems；不能只清名称集合。
             foreach (var old in removed) FilteredContainers.Remove(old);
@@ -1488,16 +1522,34 @@ public partial class MainViewModel : ObservableObject, IDisposable, IResourceAcc
     private Task DeleteContainerAsync() => RunContainerOperationAsync("删除", _ => true, _client.DeleteContainerAsync, true);
     partial void OnIsLogPaneOpenChanged(bool value)
     {
-        if (!value) CancelLogs();
-        else if (SelectedContainer is { } target) RequestLogs(target);
+        if (!value)
+        {
+            CancelLogs();
+            if (_client is IContainerLogsClient) _ = LogsPanel.CloseAsync();
+            else LogsPanel.SetUnsupportedTarget(null);
+        }
+        else if (SelectedContainer is { } target)
+        {
+            if (_client is IContainerLogsClient) _ = LogsPanel.OpenTargetAsync(target);
+            else
+            {
+                RequestLogs(target);
+                LogsPanel.SetUnsupportedTarget(target);
+            }
+        }
     }
 
     [RelayCommand]
     private void ShowLogs()
     {
         if (SelectedContainer is null) return;
-        if (IsLogPaneOpen) RequestLogs(SelectedContainer);
-        else IsLogPaneOpen = true;
+        if (!IsLogPaneOpen)
+        {
+            IsLogPaneOpen = true;
+            return;
+        }
+        if (_client is IContainerLogsClient) _ = LogsPanel.LoadHistoryCommand.ExecuteAsync(null);
+        else RequestLogs(SelectedContainer);
     }
 
     private void CancelLogs()
@@ -2048,5 +2100,7 @@ public partial class MainViewModel : ObservableObject, IDisposable, IResourceAcc
         _inspectCts?.Dispose();
         _inspectCts = null;
         CancelLogs();
+        _selectedContainerRemoved = false;
+        LogsPanel.Dispose();
     }
 }

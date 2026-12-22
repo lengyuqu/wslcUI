@@ -100,6 +100,33 @@ SDK 对象模型(Microsoft.WSL.Containers):
 - `ContainerCreateWindow.xaml(.cs)` 顶部提供“保存为模板”/“从模板加载”入口与覆盖式模板管理面板：保存当前配置、模板列表与摘要（镜像/端口/挂载/环境变量/标签/策略/更新时间）、加载、重命名、删除（二次确认）、替换当前表单确认、错误/加载问题提示；亮/暗主题使用 `ThemeResource`，窄窗口自适应并支持 Esc 关闭/取消当前确认。加载后的模板提示、确认按钮与逐行环境变量重新输入提示位于表单醒目位置。
 - 自动化测试新增模板存储/迁移/损坏隔离/写入失败恢复/名称校验、敏感值与自由文本策略、镜像复验各状态（含短 ID 碰撞、查询失败、同引用替换、仅 SDK 来源）、加载取消/替换/修改/校验失败/正常创建、旧模板 ID 不作授权、结果不确定取消后刷新不解除提交锁；Fake GUI 脚本 `scripts/gui_acceptance_v170.py` 覆盖保存、加载、创建、重命名、删除、亮/暗主题与窄窗口，截图位于 `docs/screenshots/v1.7.0/`。
 
+## 1.3 v1.8.0 架构决策：单容器日志查看与实时跟踪
+
+### 独立能力接口与结构化 CLI
+
+- 新增 `Services/IContainerLogsClient.cs`（`GetContainerLogsAsync` 历史 + `FollowContainerLogsAsync` 实时流），`WslcSdkClient` 与 `FakeWslcClient` 实现；**不修改既有 `IWslcClient` 成员**，一次性 `GetLogsAsync` 保留给兼容路径。旧后端未实现新能力时 `LogsViewModel` 显示“当前后端不支持”，`MainViewModel` 仍保留旧一次性路径兼容既有测试/调用。
+- `Models/ContainerLogs.cs` 定义 `ContainerLogQuery`（可信 `ContainerId`、`TailLines` 1–5000、默认 500、可选 `Since`/`Until`）、`LogLine`、`ContainerLogReadResult`、`ContainerLogStreamEvent`（Line / Diagnostic / Completed）与统一容量常量 `ContainerLogLimits`。
+- `Services/WslcCli.Logs.cs` 仅使用本机 `wslc 3.1.0.0 logs --help` 已声明的 `--since` / `--until` / `-n` / `-f` 与容器目标；全部通过 `ProcessStartInfo.ArgumentList` 逐参数传递，不经 shell。历史与跟踪进程都重定向原始字节 stdout/stderr（不设编码，避免无状态解码破坏跨块 UTF-8）。
+
+### 解码、并发读取与生命周期
+
+- `Services/LogLineDecoder.cs`：有状态 UTF-8 `Decoder` + 行状态机，处理跨块多字节字符、CRLF/LF/单独 CR（含 CRLF 跨块）、不完整末行与超长行；单行超过 `ContainerLogLimits.MaxLineChars=4096` 时只保留前缀并标记截断，不无限积累。`wslc logs` 不提供可靠逐行来源标记，因此日志行**不标注 stdout/stderr**；stderr 只作为 CLI 诊断（上限 16,384 字符）在异常退出时展示。
+- `WslcCli.FollowLogProcessAsync` 用有界 `Channel`（512 事件，Wait 背压）连接并发 stdout/stderr 读取任务、父进程退出任务与事件消费；取消/主动停止/消费者提前退出时取消通道、尽力 `Kill(entireProcessTree:true)` 并等待父进程退出及三个任务结束后才结束迭代，`finally` 释放 Process。历史读取同样并发排空双流、取消时终止进程树并等待回收。
+- **无自动重连**：异常退出返回 `Completed` 退出码与非零诊断，VM 置 Failed 并显示原因；重试必须用户点击。开始/重试跟踪会重置显示缓冲并执行 `logs -n N -f`（重放最近 N 行 + 新增），避免与已加载历史重复；主动停止保留当前缓冲。
+
+### 有界缓冲、队列与批量 UI
+
+- `Services/LogBuffer.cs`：`LogBuffer` 同时限制行数（5000）与总字符（1,000,000），单行再受 4096 字符限制；超限淘汰最旧行并统计 `DroppedLines/DroppedChars`、`TruncatedLines`。`BoundedLogQueue` 位于后台读取与 UI 之间，上限 2000 行 / 500,000 字符，满时**丢最旧**并累计 `DroppedLines/DroppedChars`（不阻塞读取）。
+- `Services/LogUiScheduler.cs`：生产环境 UI 线程使用 `DispatcherLogUiScheduler`，约 100ms 合并刷新；`LogsViewModel` 每次最多应用 250 行 / 128K 字符，超出留待下次刷新。测试用 `ManualLogUiScheduler` 手动触发；无 UI 环境回退 `ImmediateLogUiScheduler`。`LogsViewModel` 通过捕获的调度器投递状态/批量刷新，后台任务本身使用 `ConfigureAwait(false)`，`Dispose` 同步等待任务回收不会等待 UI 线程回调。
+- `CapacityNotice` 在抽屉内显示丢弃总条数/字符数、队列溢出条数及单行截断数；搜索/清空只作用于当前缓冲区，不暗示搜索了容器全部历史，清空不删除后端日志也不停止跟踪。
+
+### 目标身份、异步安全与 UI 状态
+
+- `ViewModels/LogsViewModel.cs`：`LogTargetLease` 捕获名称 + 规范化 ID；`VerifyTargetAsync` 每次通过 `IWslcClient.ListContainersAsync` 读取当前列表，要求 ID 合法、列表无不可用 ID、按可信 ID 前缀/精确匹配唯一、名称匹配且无同名歧义；列表查询失败返回 `VerificationFailed` 而非资源不存在。打开/加载/开始跟踪前与历史结果返回后均复验；同名重建、删除、歧义置 `TargetInvalid` 并禁用后续日志操作，绝不按名称回退。
+- 每次目标/操作递增 `_generation`；旧代次的输出（每会话独立 `BoundedLogQueue`）、错误、结束事件全部丢弃。目标切换/关闭/删除时取消旧任务并等待清理链（旧日志进程退出）后才启动新任务；回收失败 fail-closed 禁止后续启动。日志使用独立取消源，不占全局刷新忙碌锁，普通查看不阻塞资源刷新；`_follow`/`_historyCts` 保证重复开始/停止与历史/跟踪互斥。
+- `LogDrawerView`（现有抽屉）提供目标名称+短 ID（完整 ID 在提示）、连接状态、最近行数 ComboBox（100/500/1000/5000）、加载历史、开始/重试跟踪、停止跟踪、自动滚动、回到底部、清空显示、当前缓冲搜索/清除、搜索匹配数、容量/暂停/诊断提示与空/错误状态。滚动由 code-behind 监听 ListView ScrollViewer：程序化滚动抑制误判；用户向上滚动或关闭自动滚动只暂停界面滚动并提示后台仍在读取/缓冲，恢复时保留容量丢弃提示；PageUp/PageDown/Home/End 键盘滚动。全部使用 `ThemeResource` 支持亮/暗主题，两行工具栏水平滚动适配窄窗口。
+- 隐私：日志内容只存在当前 UI 缓冲，默认不写入 AppLog/设置/模板/剪贴板/导出；Fake GUI 使用合成日志并检查诊断日志不含合成日志标记。
+
 ## 2. 分层
 
 ```
@@ -159,7 +186,7 @@ services.AddSingleton<IWslcClient, WslcSdkClient>();   // 或 FakeWslcClient
 | 启停(按名) | ✅ 已用 CLI 桥接 | 3.1.0 有 `Session.OpenContainer` 但只能开 SDK 命名空间的容器，走 `wslc start/stop <name>` |
 | 删除容器 | ✅ 已用 CLI 桥接 | 走 `wslc rm <name>` |
 | 删除镜像 | ✅ 来源感知（v1.6.0 加强） | GUI 传 `ImageInfo`：CLI 来源先严格复验 CLI 完整身份再 `wslc image rm`；SDK 来源只在 SDK 会话精确匹配后 `Session.DeleteImage`；旧 `string` 路由保留兼容并继续 fail-closed |
-| 容器日志 | ✅ 已用 CLI 桥接 | 走 `wslc logs <name>`（非 `-f` 跟随） |
+| 容器日志 | ✅ 实现（Fake/单测/命令行进程接缝）；真实 `wslc logs`/`-f` 未验收 | v1.8.0：`IContainerLogsClient` + `WslcCli.Logs.cs`；历史 `logs -n N [--since/--until] <可信 ID>`，跟踪 `logs -n N -f <可信 ID>`；旧 `GetLogsAsync` 保留兼容。有界缓冲/队列、UTF-8 解码、无自动重连、容量提示、目标复验与回收见 1.3；真实运行中/退出容器/完整 ID/删除容器/高速输出等项未执行（见 CLI 兼容矩阵） |
 | 网络列举 | ✅ 已用 CLI 桥接 | 3.1.0 有 `Session.GetNetworks()` 但属 SDK 命名空间，UI 走 `wslc network ls`（`WslcCli.ParseNetworkList`，**中英双语表头** —— 3.0.4 起表头为中文） |
 | 网络创建/删除 | ✅ 已用 CLI 桥接 | 走 `wslc network create/remove <name>`（3.1.0 的 `CreateNetwork/DeleteNetwork` 同属 SDK 命名空间，不可用于 CLI 网络） |
 | 卷列举 | ✅ 已用 CLI 桥接 | 3.1.0 的 `CreateVhdVolume/DeleteVhdVolume` 是 SDK VHD 卷、与 CLI 卷无关；UI 走 `wslc volume ls --format json`（`WslcCli.ParseVolumeListJson`）。**此路径刻意不做表格回退**——Mountpoint 列只存在于 JSON 输出里 |
@@ -207,7 +234,7 @@ GA 后仍可能有破坏性变更,升级时先比对
 |------|------|
 | `dotnet build wslcUI.sln -c Debug` | 0 错误 0 警告（含 tools 下的 ConPtyProbe / wslcUI.Verify） |
 | `dotnet build src/wslcUI/wslcUI.csproj -p:Platform=x64 -c Release` | 0 错误 0 警告 |
-| `dotnet test tests/wslcUI.Tests/wslcUI.Tests.csproj -p:Platform=x64 -c Debug` | 全部通过（v1.7.0：**1052** 项；v1.6.0 为 1029 项，v1.5.1 基线 972 项） |
+| `dotnet test tests/wslcUI.Tests/wslcUI.Tests.csproj -p:Platform=x64 -c Debug` | 全部通过（v1.8.0：**1110** 项；v1.7.0 为 1052 项，v1.6.0 为 1029 项，v1.5.1 基线 972 项） |
 | `dotnet run --project tools/wslcUI.Verify -p:Platform=x64 -c Debug -- --read-only` | 只读探针通过；写探针/需要授权的项记 NA；不得在用户资源上运行默认 Verify |
 
 - **单元测试**覆盖：CLI 表格与 JSON 解析器（`Services/TableParserTests.cs`，以真机
@@ -217,5 +244,5 @@ GA 后仍可能有破坏性变更,升级时先比对
   `ArgumentList` 参数整体性、ConPTY 创建/交互/跨块 UTF-8、SDK 取消清理链。
   它经 `InternalsVisibleTo` 直接调用仓库内真实代码路径，而非逻辑副本。
 - **环境前置检查**：`powershell -ExecutionPolicy Bypass -File scripts\verify-env.ps1`。
-- **隔离验收**：真实容器创建/生命周期/模板后创建需用户明确授权的隔离环境；运行 `scripts/verify-container-isolation.ps1 -TestImage <测试镜像> -ConfirmIsolatedEnvironment`（本仓库 v1.7.0 交付仍未执行真实写入）。真实验收前不得将“Fake GUI / 只读 Verify”写成真实后端通过。Fake GUI 验收使用 `scripts/gui_acceptance_v170.py`（`WSLCUI_BACKEND=fake` + 隔离设置/日志/模板目录），截图位于 `docs/screenshots/v1.7.0/`。
+- **隔离验收**：真实容器创建/生命周期/模板后创建/日志历史与跟踪需用户明确授权的隔离环境；运行 `scripts/verify-container-isolation.ps1 -TestImage <测试镜像> -ConfirmIsolatedEnvironment`（v1.7.0/v1.8.0 交付均未执行真实写入或真实日志验收）。真实验收前不得将“Fake GUI / 只读 Verify / 帮助文本”写成真实后端通过。Fake GUI 验收：v1.8.0 使用 `scripts/gui_acceptance_v180.py`（合成日志、隔离设置/日志/模板、五个场景），截图 `docs/screenshots/v1.8.0/`；v1.7.0 使用 `scripts/gui_acceptance_v170.py`，截图 `docs/screenshots/v1.7.0/`。本轮自包含 publish 同步 17 XBF（含 `Views/LogDrawerView.xbf`）+ 2,267,464 字节合并 PRI，发布 exe 跑通 Fake 主流程。
 - **发布资源检查**：自包含 publish 后用 `bash scripts/sync-winui-resources.sh <build-root> <publish-dir>` 同步全部 XBF/PRI；`scripts/build-installer.sh` 已自动调用并校验必需清单。

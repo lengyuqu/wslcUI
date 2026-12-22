@@ -49,7 +49,7 @@ namespace wslcUI.Services;
 ///   - CreateVolumeAsync    ← `wslc volume create &lt;name&gt;`
 ///   - RemoveVolumeAsync    ← `wslc volume remove &lt;name&gt;`
 /// </summary>
-public sealed class WslcSdkClient : IWslcClient, IImageSourceAwareClient, IDisposable
+public sealed class WslcSdkClient : IWslcClient, IImageSourceAwareClient, IContainerLogsClient, IDisposable
 {
     private readonly string _storagePath =
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -458,6 +458,15 @@ public sealed class WslcSdkClient : IWslcClient, IImageSourceAwareClient, IDispo
 
     public Task<string> GetLogsAsync(string name, CancellationToken ct = default) =>
         WslcCli.GetLogsAsync(name, ct);
+
+    // v1.8.0 日志能力（SDK 3.1.0 仍无 logs 投影，走 CLI 结构化参数/流式进程）。
+    public Task<ContainerLogReadResult> GetContainerLogsAsync(
+        ContainerLogQuery query, CancellationToken ct = default) =>
+        WslcCli.GetContainerLogsAsync(query, ct);
+
+    public IAsyncEnumerable<ContainerLogStreamEvent> FollowContainerLogsAsync(
+        ContainerLogQuery query, CancellationToken ct = default) =>
+        WslcCli.FollowContainerLogsAsync(query, ct);
 
     // ---- stats (no SDK projection → CLI bridge, see WslcCli.cs) ----
     public Task<IReadOnlyList<StatInfo>> GetStatsAsync(CancellationToken ct = default) =>

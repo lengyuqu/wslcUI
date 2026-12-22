@@ -1,9 +1,11 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
+using System.Threading.Channels;
 using System.Threading.Tasks;
 using wslcUI.Models;
 
@@ -14,7 +16,7 @@ namespace wslcUI.Services;
 /// instance-scoped and mutable across refreshes, so create/run/start/stop/delete flows
 /// behave like a small session instead of returning a fixed snapshot every time.
 /// </summary>
-public sealed class FakeWslcClient : IWslcClient, IImageSourceAwareClient
+public sealed class FakeWslcClient : IWslcClient, IImageSourceAwareClient, IContainerLogsClient
 {
     private const string WebContainerId = "0f1e2d3c4b5a6789abcdef0123456789abcdef0123456789abcdef0123456789";
     private const string DbContainerId = "1a2b3c4d5e6f7890abcdef0123456789abcdef0123456789abcdef0123456789";
@@ -33,8 +35,17 @@ public sealed class FakeWslcClient : IWslcClient, IImageSourceAwareClient
     private readonly List<StatInfo> _stats = new();
     private readonly Dictionary<string, List<ContainerMount>> _mounts = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, string> _logs = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, List<string>> _logLines = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, FakeLogFollower> _followers = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, HashSet<int>> _containerHostPorts = new(StringComparer.OrdinalIgnoreCase);
     private int _createCalls;
+    private int _listContainersCalls;
+    private TaskCompletionSource<bool> _logFollowerStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly bool _autoPlayLogs;
+    private readonly int _autoPlayIntervalMs;
+    private readonly int _autoPlayMaxLines;
+    private readonly bool _failFollowFromEnv;
+    private readonly int _seedLines;
 
     public FakeWslcClient()
     {
@@ -87,6 +98,24 @@ public sealed class FakeWslcClient : IWslcClient, IImageSourceAwareClient
             new() { Name = "cache-vol", Driver = "vhd" },
         };
         foreach (var container in _containers) AddOrUpdateStatLocked(container);
+        _autoPlayLogs = IsEnvEnabled("WSLCUI_FAKE_LOG_AUTOPLAY");
+        _failFollowFromEnv = IsEnvEnabled("WSLCUI_FAKE_LOG_FAIL_FOLLOW");
+        if (int.TryParse(Environment.GetEnvironmentVariable("WSLCUI_FAKE_LOG_INTERVAL_MS"),
+                out var logIntervalMs))
+            _autoPlayIntervalMs = Math.Clamp(logIntervalMs, 10, 60_000);
+        else
+            _autoPlayIntervalMs = 350;
+        if (int.TryParse(Environment.GetEnvironmentVariable("WSLCUI_FAKE_LOG_MAX_LINES"),
+                out var logMaxLines) && logMaxLines > 0)
+            _autoPlayMaxLines = logMaxLines;
+        if (int.TryParse(Environment.GetEnvironmentVariable("WSLCUI_FAKE_LOG_SEED_LINES"),
+                out var seedLines) && seedLines > 0)
+            _seedLines = Math.Clamp(seedLines, 1, 500);
+        if (IsEnvEnabled("WSLCUI_FAKE_LOG_EMPTY")) EmptyLogs = true;
+        lock (_gate)
+        {
+            foreach (var container in _containers) EnsureSeedLogsLocked(container);
+        }
         // Fake 隔离 GUI 验收钩子：仅影响内存 Fake，不连接真实后端。
         if (string.Equals(Environment.GetEnvironmentVariable("WSLCUI_FAKE_FAIL_NEXT_CREATE"), "1",
                 StringComparison.OrdinalIgnoreCase))
@@ -104,9 +133,14 @@ public sealed class FakeWslcClient : IWslcClient, IImageSourceAwareClient
             _stats.Clear();
             _mounts.Clear();
             _logs.Clear();
+            _logLines.Clear();
+            _followers.Clear();
             _containerHostPorts.Clear();
         }
     }
+
+    private static bool IsEnvEnabled(string name) =>
+        string.Equals(Environment.GetEnvironmentVariable(name), "1", StringComparison.OrdinalIgnoreCase);
 
     // ---- deterministic fault/latency hooks for view-model tests ----
     public TimeSpan CreateDelay { get; set; }
@@ -116,8 +150,57 @@ public sealed class FakeWslcClient : IWslcClient, IImageSourceAwareClient
     public bool FailNextStart { get; set; }
     public bool ExitImmediatelyAfterStart { get; set; }
     public int CreateCalls => Volatile.Read(ref _createCalls);
+    public int ListContainersCalls => Volatile.Read(ref _listContainersCalls);
     public HashSet<int> OccupiedHostPorts { get; } = new();
     public List<ImageSourceWarning> ImageSourceWarnings { get; } = new();
+
+    // ---- deterministic hooks for log history/follow tests (in-memory only) ----
+    public Func<CancellationToken, Task<IReadOnlyList<ContainerInfo>>>? ListContainersHandler { get; set; }
+    public TaskCompletionSource<bool>? ListContainersGate { get; set; }
+    public TaskCompletionSource<bool>? LogHistoryGate { get; set; }
+    public Exception? NextLogHistoryError { get; set; }
+    public bool FailNextLogHistory { get; set; }
+    public TaskCompletionSource<bool>? LogFollowStartGate { get; set; }
+    public Exception? NextLogFollowStartError { get; set; }
+    public bool FailNextLogFollowStart { get; set; }
+    public bool EmptyLogs { get; set; }
+    public List<ContainerLogQuery> LogHistoryQueries { get; } = new();
+    public List<ContainerLogQuery> LogFollowQueries { get; } = new();
+    public int LogHistoryCalls { get; private set; }
+    public int LogFollowCalls { get; private set; }
+    public int ActiveLogFollowerCount
+    {
+        get { lock (_gate) return _followers.Count; }
+    }
+
+    private sealed class FakeLogFollower
+    {
+        public Channel<string> Lines { get; } = Channel.CreateUnbounded<string>();
+        public TaskCompletionSource<(int ExitCode, string? Error)> Completion { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
+
+    private void EnsureSeedLogsLocked(ContainerInfo container)
+    {
+        if (_logLines.ContainsKey(container.Id)) return;
+        var count = _seedLines > 0 ? _seedLines : (container.Name == "db" ? 4 : 12);
+        var lines = new List<string>(count);
+        for (var i = 1; i <= count; i++)
+        {
+            lines.Add(container.Name == "db"
+                ? $"[fake] db #{i:D2} 合成缓存日志 · 状态 {container.Status}"
+                : $"[fake] {container.Name} #{i:D2} 请求示例 GET /health -> 200 · 合成日志");
+        }
+        _logLines[container.Id] = lines;
+    }
+
+    private ContainerInfo? FindContainerByIdLocked(string? reference)
+    {
+        var id = WslcCli.NormalizeContainerId(reference);
+        if (!ContainerIdMatcher.IsUsable(id) || id.Length > 64) return null;
+        var matches = _containers.Where(c => ContainerIdMatcher.Matches(id, c.Id)).Take(2).ToList();
+        return matches.Count == 1 ? matches[0] : null;
+    }
 
     private ContainerInfo? FindContainerLocked(string? reference)
     {
@@ -138,10 +221,16 @@ public sealed class FakeWslcClient : IWslcClient, IImageSourceAwareClient
 
     public Task<bool> IsReadyAsync(CancellationToken ct = default) => Task.FromResult(true);
 
-    public Task<IReadOnlyList<ContainerInfo>> ListContainersAsync(CancellationToken ct = default)
+    public async Task<IReadOnlyList<ContainerInfo>> ListContainersAsync(CancellationToken ct = default)
     {
+        Interlocked.Increment(ref _listContainersCalls);
         ct.ThrowIfCancellationRequested();
-        lock (_gate) return Task.FromResult<IReadOnlyList<ContainerInfo>>(_containers.ToList());
+        if (ListContainersHandler is { } handler)
+            return await handler(ct).ConfigureAwait(false);
+        if (ListContainersGate is { } gate)
+            await gate.Task.WaitAsync(ct).ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
+        lock (_gate) return _containers.ToList();
     }
 
     public Task<IReadOnlyList<ImageInfo>> ListImagesAsync(CancellationToken ct = default) =>
@@ -241,9 +330,11 @@ public sealed class FakeWslcClient : IWslcClient, IImageSourceAwareClient
         {
             var target = FindContainerLocked(name);
             if (target is null) return Task.CompletedTask;
+            FinishFollowerLocked(target.Id, 1, "容器已删除，日志跟踪结束。");
             _containers.Remove(target);
             _mounts.Remove(target.Name);
             _logs.Remove(target.Name);
+            _logLines.Remove(target.Id);
             _stats.RemoveAll(s => string.Equals(s.ContainerId, target.Id, StringComparison.OrdinalIgnoreCase) ||
                                   string.Equals(s.Container, target.Name, StringComparison.Ordinal));
             _containerHostPorts.Remove(target.Id);
@@ -311,6 +402,265 @@ public sealed class FakeWslcClient : IWslcClient, IImageSourceAwareClient
                     ? log
                     : $"[fake logs] container {target.Name} is {target.Status.ToLowerInvariant()}…");
             return Task.FromResult($"[fake logs] container {ResolveContainerName(name)} is running…");
+        }
+    }
+
+    // ---------------- v1.8.0 container logs (in-memory only; never starts wslc) ----------------
+
+    public async Task<ContainerLogReadResult> GetContainerLogsAsync(
+        ContainerLogQuery query, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(query);
+        ct.ThrowIfCancellationRequested();
+        lock (_gate)
+        {
+            LogHistoryQueries.Add(query);
+            LogHistoryCalls++;
+        }
+        if (LogHistoryGate is { } gate)
+            await gate.Task.WaitAsync(ct).ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
+        if (NextLogHistoryError is { } error)
+        {
+            NextLogHistoryError = null;
+            throw error;
+        }
+        if (FailNextLogHistory)
+        {
+            FailNextLogHistory = false;
+            throw new InvalidOperationException("模拟读取历史日志失败（Fake）。");
+        }
+        lock (_gate)
+        {
+            var target = FindContainerByIdLocked(query.ContainerId)
+                ?? throw new InvalidOperationException("找不到目标容器，无法读取日志。");
+            EnsureSeedLogsLocked(target);
+            if (EmptyLogs)
+                return new ContainerLogReadResult(Array.Empty<LogLine>(), "", 0, 0, 0);
+            var tail = Math.Clamp(query.TailLines, ContainerLogLimits.MinTailLines,
+                ContainerLogLimits.MaxTailLines);
+            var lines = _logLines[target.Id];
+            var buffer = new LogBuffer(tail, ContainerLogLimits.MaxBufferChars,
+                ContainerLogLimits.MaxLineChars);
+            buffer.AddRange(lines.TakeLast(tail).Select(line => new LogLine(line)));
+            return new ContainerLogReadResult(buffer.Snapshot(), "", buffer.DroppedLines,
+                buffer.DroppedChars, buffer.TruncatedLines);
+        }
+    }
+
+    public async IAsyncEnumerable<ContainerLogStreamEvent> FollowContainerLogsAsync(
+        ContainerLogQuery query, [EnumeratorCancellation] CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(query);
+        ct.ThrowIfCancellationRequested();
+        lock (_gate)
+        {
+            LogFollowQueries.Add(query);
+            LogFollowCalls++;
+        }
+        if (LogFollowStartGate is { } gate)
+            await gate.Task.WaitAsync(ct).ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
+        if (NextLogFollowStartError is { } error)
+        {
+            NextLogFollowStartError = null;
+            throw error;
+        }
+        if (FailNextLogFollowStart)
+        {
+            FailNextLogFollowStart = false;
+            throw new InvalidOperationException("模拟启动实时跟踪失败（Fake）。");
+        }
+
+        ContainerInfo target;
+        FakeLogFollower follower;
+        List<string> initial;
+        lock (_gate)
+        {
+            target = FindContainerByIdLocked(query.ContainerId)
+                ?? throw new InvalidOperationException("找不到目标容器，无法开始实时跟踪。");
+            if (_followers.ContainsKey(target.Id))
+                throw new InvalidOperationException("该容器已有实时日志跟踪在运行。");
+            EnsureSeedLogsLocked(target);
+            var tail = Math.Clamp(query.TailLines, ContainerLogLimits.MinTailLines,
+                ContainerLogLimits.MaxTailLines);
+            initial = EmptyLogs ? new List<string>() : _logLines[target.Id].TakeLast(tail).ToList();
+            follower = new FakeLogFollower();
+            _followers[target.Id] = follower;
+            if (_logFollowerStarted.Task.IsCompleted)
+                _logFollowerStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            _logFollowerStarted.TrySetResult(true);
+        }
+
+        using var autoPlayCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        if (_autoPlayLogs || _failFollowFromEnv)
+            _ = RunAutoPlayAsync(target.Id, autoPlayCts.Token);
+        try
+        {
+            foreach (var line in initial)
+            {
+                ct.ThrowIfCancellationRequested();
+                yield return ContainerLogStreamEvent.FromLine(new LogLine(line));
+            }
+
+            while (await follower.Lines.Reader.WaitToReadAsync(ct).ConfigureAwait(false))
+            {
+                while (follower.Lines.Reader.TryRead(out var line))
+                {
+                    ct.ThrowIfCancellationRequested();
+                    yield return ContainerLogStreamEvent.FromLine(new LogLine(line));
+                }
+            }
+
+            var result = await follower.Completion.Task.ConfigureAwait(false);
+            if (!string.IsNullOrWhiteSpace(result.Error))
+                yield return ContainerLogStreamEvent.FromDiagnostic(result.Error!);
+            yield return ContainerLogStreamEvent.FromExit(result.ExitCode);
+        }
+        finally
+        {
+            autoPlayCts.Cancel();
+            lock (_gate)
+            {
+                if (_followers.TryGetValue(target.Id, out var current) && ReferenceEquals(current, follower))
+                    _followers.Remove(target.Id);
+                follower.Lines.Writer.TryComplete();
+                if (_followers.Count == 0)
+                    _logFollowerStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            }
+        }
+    }
+
+    private async Task RunAutoPlayAsync(string containerId, CancellationToken ct)
+    {
+        var index = 0;
+        try
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                await Task.Delay(_autoPlayIntervalMs, ct).ConfigureAwait(false);
+                index++;
+                if (_failFollowFromEnv && index == 1)
+                {
+                    FailFakeLogStream(containerId, 7, "模拟实时日志失败（Fake 验收，exit 7）。");
+                    return;
+                }
+                AppendFakeLog(containerId,
+                    $"[fake] 合成实时日志 #{index:D2} · 中文 UTF-8 追加 · 非真实用户日志");
+                if (_autoPlayMaxLines > 0 && index >= _autoPlayMaxLines)
+                {
+                    CompleteFakeLogStream(containerId, 0);
+                    return;
+                }
+            }
+        }
+        catch (OperationCanceledException) { }
+    }
+
+    public bool AppendFakeLog(string reference, string text)
+    {
+        lock (_gate)
+        {
+            var target = FindContainerLocked(reference);
+            if (target is null) return false;
+            EnsureSeedLogsLocked(target);
+            _logLines[target.Id].Add(text ?? "");
+            if (_followers.TryGetValue(target.Id, out var follower))
+                follower.Lines.Writer.TryWrite(text ?? "");
+            return true;
+        }
+    }
+
+    public bool CompleteFakeLogStream(string reference, int exitCode = 0)
+    {
+        lock (_gate)
+        {
+            var target = FindContainerLocked(reference);
+            return target is not null && FinishFollowerLocked(target.Id, exitCode, null);
+        }
+    }
+
+    public bool FailFakeLogStream(string reference, int exitCode = 7,
+        string message = "模拟实时日志异常退出（Fake）。")
+    {
+        lock (_gate)
+        {
+            var target = FindContainerLocked(reference);
+            return target is not null && FinishFollowerLocked(target.Id, exitCode, message);
+        }
+    }
+
+    private bool FinishFollowerLocked(string containerId, int exitCode, string? error)
+    {
+        if (!_followers.TryGetValue(containerId, out var follower)) return false;
+        follower.Completion.TrySetResult((exitCode, error));
+        follower.Lines.Writer.TryComplete();
+        return true;
+    }
+
+    public Task WaitForLogFollowerAsync(CancellationToken ct = default)
+    {
+        Task<bool> started;
+        lock (_gate)
+        {
+            if (_followers.Count > 0) return Task.CompletedTask;
+            started = _logFollowerStarted.Task;
+        }
+        return started.WaitAsync(ct);
+    }
+
+    /// <summary>Test helper: append a container row without going through create validation.</summary>
+    public void AddContainerForTests(ContainerInfo container)
+    {
+        ArgumentNullException.ThrowIfNull(container);
+        lock (_gate)
+        {
+            _containers.Add(container);
+            _mounts[container.Name] = new List<ContainerMount>();
+            EnsureSeedLogsLocked(container);
+            AddOrUpdateStatLocked(container);
+        }
+    }
+
+    /// <summary>Test helper: remove the matched row and end its active follower.</summary>
+    public bool RemoveContainerForTests(string reference)
+    {
+        lock (_gate)
+        {
+            var target = FindContainerLocked(reference);
+            if (target is null) return false;
+            FinishFollowerLocked(target.Id, 1, "容器已删除，日志跟踪结束。");
+            _containers.Remove(target);
+            _mounts.Remove(target.Name);
+            _logs.Remove(target.Name);
+            _logLines.Remove(target.Id);
+            _stats.RemoveAll(s => string.Equals(s.ContainerId, target.Id, StringComparison.OrdinalIgnoreCase));
+            _containerHostPorts.Remove(target.Id);
+            return true;
+        }
+    }
+
+    /// <summary>Test helper: replace a same-name container with a new identity (new ID).</summary>
+    public void ReplaceContainerSameNameForTests(ContainerInfo replacement)
+    {
+        ArgumentNullException.ThrowIfNull(replacement);
+        lock (_gate)
+        {
+            foreach (var old in _containers.Where(c =>
+                         string.Equals(c.Name, replacement.Name, StringComparison.OrdinalIgnoreCase)).ToList())
+            {
+                FinishFollowerLocked(old.Id, 1, "目标容器已被同名容器替换，日志跟踪结束。");
+                _containers.Remove(old);
+                _mounts.Remove(old.Name);
+                _logs.Remove(old.Name);
+                _logLines.Remove(old.Id);
+                _stats.RemoveAll(s => string.Equals(s.ContainerId, old.Id, StringComparison.OrdinalIgnoreCase));
+                _containerHostPorts.Remove(old.Id);
+            }
+            _containers.Add(replacement);
+            _mounts[replacement.Name] = new List<ContainerMount>();
+            EnsureSeedLogsLocked(replacement);
+            AddOrUpdateStatLocked(replacement);
         }
     }
 
@@ -872,6 +1222,10 @@ public sealed class FakeWslcClient : IWslcClient, IImageSourceAwareClient
             _mounts[name] = mounts;
             _containerHostPorts[id] = hostPorts;
             _logs[name] = $"[fake logs] container {name} is {container.Status.ToLowerInvariant()}…";
+            _logLines[id] = new List<string>
+            {
+                $"[fake] 容器 {name} 已创建（合成日志，非真实用户日志）",
+            };
             AddOrUpdateStatLocked(container);
             progress?.Report($"容器 {name} 已创建。");
 

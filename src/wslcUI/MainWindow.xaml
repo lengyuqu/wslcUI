@@ -173,14 +173,10 @@
             </Grid>
         </Button>
 
-        <Border Grid.Row="5" Height="230" Background="{ThemeResource LogPaneBg}"
+        <Border Grid.Row="5" Height="350" Background="{ThemeResource LogPaneBg}"
                 BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="0,1,0,0"
                 Visibility="{x:Bind conv:BoolConverters.ToVisibility(ViewModel.IsLogPaneOpen), Mode=OneWay}">
-            <ScrollViewer Padding="12">
-                <TextBlock Text="{x:Bind ViewModel.Logs, Mode=OneWay}"
-                           FontFamily="Consolas" FontSize="12" TextWrapping="Wrap"
-                           IsTextSelectionEnabled="True" />
-            </ScrollViewer>
+            <views:LogDrawerView />
         </Border>
 
         <!-- ============ 状态栏 ============ -->
