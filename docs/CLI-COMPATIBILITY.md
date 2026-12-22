@@ -1,6 +1,7 @@
-# wslc CLI 兼容性与目标身份矩阵（v1.9.0）
+# wslc CLI 兼容性与目标身份矩阵（v2.0.0）
 
 > 本机核实版本：`wslc 3.1.0.0`（2026-12-22，Windows；`wslc --version`、`wslc logs --help`、`wslc list -a --no-trunc` 只读执行）。**本表严格区分“帮助文本已核实 / 只读命令已核实 / 真实写入或真实日志跟踪未执行”**。
+> **v2.0.0 发布准备（2026-12-23）**：仍**未获得真实后端写入/安装授权**，因此 `create`/`run`/生命周期/日志/真实 inspect/端口/卷/bind/GUI 真实端到端均**未执行**；仅完成只读环境核实（`wslc 3.1.0.0`、5 个镜像、0 容器、0 卷、3 个默认网络）、隔离验收工具强化与 Fake 测试、诊断解析静态线索回退与合成测试、构建/单测/只读 Verify/Fake GUI/发布产物检查。`scripts/verify-container-isolation.ps1` 已重写为默认拒绝、唯一资源身份、写前/写后复验、失败清理与 PASS/FAIL/SKIP/NOT RUN 报告的验收脚本（Fake 测试 17 项通过），**真实后端运行结果仍为 NOT RUN**，详见 `docs/RELEASE-READINESS-v2.0.0.md` 与 `docs/ACCEPTANCE-v2.0.0.md`。
 > v1.6.0 与 v1.7.0 均未获得在用户环境进行真实容器/镜像写入测试的明确授权，因此所有 `create` / `run` / `start` / `stop` / `restart` / `rm` 等写操作均**未在真实后端执行**；不得把 Fake、命令帮助或只读 Verify 当作真实写入兼容性证据。
 > 可独立执行的隔离环境验收脚本见 `scripts/verify-container-isolation.ps1`（需用户明确授权并传入测试镜像；默认不运行）。
 > v1.8.0 日志验收状态：**未创建或修改任何真实容器**；`wslc list -a --no-trunc` 只读返回空表（0 个容器），因此真实 `wslc logs` / `wslc logs -f` 的容器行为**逐项未执行**（见第 4 节）。Fake、单测、`cmd.exe` 进程接缝与只读帮助文本不能证明真实后端行为。
@@ -113,6 +114,8 @@
 | `Config.Image`（回退顶层 `Image`）、`Config.Healthcheck.Test`（含 `NONE`） | **模拟兼容夹具** | **尚未真机验证** |
 | `NetworkSettings.Networks[].IPAddress/Gateway`、`NetworkSettings.Ports`（回退 `HostConfig.PortBindings`）、`HostConfig.NetworkMode` | **模拟兼容夹具** | **尚未真机验证** |
 | `HostConfig.Memory`、`NanoCpus`（回退 `CpuQuota`/`CpuPeriod`）、`CpusetCpus`、`ShmSize`、`PidsLimit`、`RestartPolicy.Name/MaximumRetryCount` | **模拟兼容夹具** | **尚未真机验证** |
+| 顶层 `Ports`（`NetworkSettings.Ports` 与 `HostConfig.PortBindings` 都不可用时的回退） | **静态线索 + 合成兼容夹具**：`wslc 3.1.0.0` 二进制字段名列表含顶层 `Ports`；v2.0.0 新增回退与测试 | **尚未真机验证**；不是实际 inspect 输出证据 |
+| `HostConfig.Healthcheck`（`Config.Healthcheck` 缺失/null 时的回退） | **静态线索 + 合成兼容夹具**：`wslc 3.1.0.0` 二进制字段名列表含 `HostConfig` 相关 `Healthcheck`；v2.0.0 新增回退与测试 | **尚未真机验证**；不是实际 inspect 输出证据 |
 | 环境变量、`Cmd`、`Args`、`Labels`、`Path`、`State.Error`、`Health.Log[].Output`、未知字段 | 明确**不进入**诊断模型/UI/AppLog/异常；单测断言敏感 sentinel 不存在 | 隐私策略已单测；真实输出字段存在性未验证（不依赖它们） |
 | Fake 场景（健康/不健康/检查中/无健康检查/异常退出/缺字段/部分失败/查询失败/不支持/目标替换） | `FakeWslcClient` 内存合成 + `FakeDiagnosticsTests` / Fake GUI | 仅证明 UI/状态机/解析接口；**不证明真实 wslc 输出** |
 
@@ -122,3 +125,9 @@
 2. 仅创建带唯一标识的本轮测试容器，记录创建、测试、清理结果；仅操作本轮创建并确认可信 ID 的资源，清理仅限这些资源。
 3. 在隔离容器上分别验证：运行中、正常退出、非零退出、有/无健康检查、网络/端口/挂载、CPU/内存/PID 限制；记录实际 `wslc inspect <完整 ID> --format json` 白名单字段形状（不得保存原始敏感输出/环境变量/命令参数/标签/健康输出原文到测试快照或交付物）。
 4. 逐项记录完整 ID 目标、单对象/数组形态、字段缺失/null/类型变化与解析结果；未观察到的字段继续标“未验证”，不得用 Fake/单测夹具冒充真机输出。
+
+## 6. v2.0.0 隔离验收工具与状态
+
+- `scripts/verify-container-isolation.ps1`：默认拒绝写入（必须显式 `-ConfirmIsolatedEnvironment`、`-IsolationScope` 与已存在于 CLI 默认会话的 `-TestImage`）；生成唯一 `runId = v200-<8hex>`、资源名与标签 `wslcui.isolation.run=<runId>`；写前检查名称冲突；`create`/`run -d` 用唯一 `--cidfile` 获取并严格校验 64 位完整 ID，经 `list -a --no-trunc` 与 `inspect` 复验身份；每次写操作前后复验；无可信 ID 不按名称删除；不 prune、不 pull/push/image rm；可选卷/网络/宿主目录/端口/exec/cp 仅在显式开关下使用；失败/超时清理并按 `PASS`/`FAIL`/`SKIP`/`NOT RUN` 输出人读与机器读摘要；不把环境变量值、凭据、完整 inspect 原文或真实日志写入报告。
+- 工具自测：`scripts/tests/fake_wslc/FakeWslc.cs` + `scripts/tests/test_verify_container_isolation.py`，17 项 Fake 测试全部通过（参数拒绝、名称冲突、完整 ID/身份不一致、create 失败/超时/缺 cidfile、日志失败、诊断可选字段缺失、rm 失败、KeepResources、路径边界/无关目录保留、可选资源与清理）。
+- 真实运行状态：**NOT RUN**（无隔离授权；只读列表保持 0 容器/0 卷/3 默认网络）。真实验收条件、GUI 端到端与安装/升级/卸载步骤见 `docs/ACCEPTANCE-v2.0.0.md`。
