@@ -22,7 +22,7 @@ Windows 原生 UI 的 **WSL 容器（wslc）图形管理器**。本质 = 给 `ws
     - 自签证书必须带 `--insecure`。
   - 建仓：`tea repos create --name <x> --login git233`（**别带 `--owner`/`--insecure`**，否则报 `not found`）。
 - 自签证书：`git` 访问需 `git config http.https://git233.phynews.com:18443/.sslVerify false`（已为仓库配好）。凭据走 `store` helper 读 `~/.git-credentials`（注意文件里 host 是 `%3a` 编码端口，裸 URL push 时 git 按字面匹配；若认证失败请补一条明文 `:18443` 端口的条目）。
-- 主分支：`master`。
+- git233 默认主分支：`main`（旧 `master` 保留为 v1.5.0 基线）。
 
 ## 3. 如何构建
 
@@ -451,4 +451,4 @@ WinUI 3 的 `Grid`（`FrameworkElement`）有 `RequestedTheme` 属性，`MainWin
 5. ✅ 镜像构建 + 交互式终端均已实现（`wslc build -t` CLI 桥接 / `wslc exec -it` + ConPTY + XTerm.NET cell 渲染）。CLI 侧已真机验证（verify 工具 9/9，见 `tools/wslcUI.Verify`）；ConPTY 侧 lpValue bug 已修（`aa35cac`），**视觉验收卡在本机系统级 ConPTY 故障**（见第 5 节交互式终端段），待 Windows 更新后复验。
 6. ~~attach 到已运行进程~~ ✅ 已完成（见第 5 节路线图）；~~错误码映射表~~ ✅ 官方码全集已核对入库（2026-09-04）：`WslcCli.ErrorHints` 现覆盖 wslcsdk.h 全部 15 个 `WSLC_E_*`（0x8004_0601..060F，经 docs.rs/wslc-sys 与 wsl.dev C# `Error` 枚举双重核对）+ 4 个 WinRT/COM 标准 HRESULT；**修正过一处码名 bug**（`WSLC_E_CONTAINER_RUNNING` → 官方名 `WSLC_E_CONTAINER_IS_RUNNING`，旧条目永不命中）。`TranslateCliError` 未命中码会 `Debug.WriteLine` 留痕——H2 之后的"随用随补"以此信号为准。`*_IN_USE` 三码官方清单未收录（惯例预置，真机观测后校正）；~~真键盘事件转发~~ ✅ 已完成（R4，见第 5 节）。
    历史遗留 P1a：本机 ConPTY 机器级故障仍待 Windows 更新后复验；本轮 GUI 与 ID 参数的验收状态另见实际验证报告，不以历史结论代替。
-7. **v1.6.0（2026-12-22，本地 feature/v1.6.0-container-run，版本 1.6.0）**：完成镜像来源/身份重构、CLI 默认拉取、独立参数模型/校验/命令构建、CLI `create`/`run -d`（`--cidfile`、结果分类/取消复核/不自动删除重试）、状态化 Fake、独立 `ContainerCreateWindow`（5 配置页/命令预览/脱敏/入口/创建后刷新定位）、测试增至 1029 项、Fake GUI 验收与自包含资源同步脚本。**未做/待验收**：真实后端容器创建、持久化、完整/短 ID 命令矩阵与 Windows bind 路径等需隔离环境授权；本机 ConPTY 故障仍待复验；未合并 master、未推送、未打 tag/发版。
+7. **v1.6.0（2026-12-22，版本 1.6.0）**：完成镜像来源/身份重构、CLI 默认拉取、独立参数模型/校验/命令构建、CLI `create`/`run -d`（`--cidfile`、结果分类/取消复核/不自动删除重试）、状态化 Fake、独立 `ContainerCreateWindow`（5 配置页/命令预览/脱敏/入口/创建后刷新定位）、测试增至 1029 项、Fake GUI 验收与自包含资源同步脚本。v1.5.1 修复及 v1.6.0 已通过 git233 PR #1 合并到 `main`；未打 tag/发版。**未做/待验收**：真实后端容器创建、持久化、完整/短 ID 命令矩阵与 Windows bind 路径等需隔离环境授权；本机 ConPTY 故障仍待复验。
