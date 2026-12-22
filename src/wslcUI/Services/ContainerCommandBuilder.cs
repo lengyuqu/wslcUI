@@ -12,7 +12,9 @@ public static class ContainerCommandBuilder
 {
     public const string CidFilePreviewPlaceholder = "<临时文件>";
 
-    public static ContainerCommandPlan Build(ContainerCreateOptions options, bool run, string? cidFilePath = null)
+    public static ContainerCommandPlan Build(
+        ContainerCreateOptions options, bool run, string? cidFilePath = null,
+        bool includeFreeTextInPreview = false)
     {
         ArgumentNullException.ThrowIfNull(options);
         var image = options.ImageReference?.Trim() ?? "";
@@ -26,7 +28,13 @@ public static class ContainerCommandBuilder
         AddOption(args, "--hostname", options.Hostname);
         AddOption(args, "-w", options.WorkingDirectory);
         AddOption(args, "-u", options.User);
-        AddOption(args, "--entrypoint", options.Entrypoint);
+        var freeTextIndexes = new List<int>();
+        if (!string.IsNullOrWhiteSpace(options.Entrypoint))
+        {
+            args.Add("--entrypoint");
+            args.Add(options.Entrypoint.Trim());
+            freeTextIndexes.Add(args.Count - 1);
+        }
 
         AddOption(args, "--network", options.Network);
         foreach (var alias in NonEmpty(options.NetworkAliases))
@@ -69,8 +77,8 @@ public static class ContainerCommandBuilder
             if (key.Length == 0 && value.Length == 0) continue;
             args.Add("-e");
             var token = key + "=" + value;
-            if (env.IsSensitive)
-                redactedEnv.Add((args.Count, key));
+            // 预览不显示任何环境变量值：变量名不足以判断值是否敏感，且值可能来自批量粘贴或模板重填。
+            redactedEnv.Add((args.Count, key));
             args.Add(token);
         }
         AddOption(args, "--env-file", options.EnvironmentFile);
@@ -79,6 +87,7 @@ public static class ContainerCommandBuilder
         {
             args.Add("-l");
             args.Add(label);
+            freeTextIndexes.Add(args.Count - 1);
         }
 
         AddOption(args, "--cpus", options.CpuLimit);
@@ -128,7 +137,12 @@ public static class ContainerCommandBuilder
         }
         else
         {
-            AddOption(args, "--health-cmd", options.HealthCheckCommand);
+            if (!string.IsNullOrWhiteSpace(options.HealthCheckCommand))
+            {
+                args.Add("--health-cmd");
+                args.Add(options.HealthCheckCommand.Trim());
+                freeTextIndexes.Add(args.Count - 1);
+            }
             AddOption(args, "--health-interval", options.HealthInterval);
             AddOption(args, "--health-timeout", options.HealthTimeout);
             AddOption(args, "--health-retries", options.HealthRetries);
@@ -142,12 +156,14 @@ public static class ContainerCommandBuilder
         }
 
         args.Add(image);
+        var positionalStart = args.Count;
         AddOption(args, "", options.Command, positional: true);
         foreach (var arg in options.CommandArguments ?? new List<string>())
         {
             // 每一项参数独立传递；即使为空字符串也是用户明确给出的一个 argv。
             if (arg is not null) args.Add(arg);
         }
+        for (var i = positionalStart; i < args.Count; i++) freeTextIndexes.Add(i);
 
         var redactedKeys = new List<string>();
         var previewArgs = new List<string>(args);
@@ -156,15 +172,26 @@ public static class ContainerCommandBuilder
             previewArgs[index] = key + "=••••••";
             redactedKeys.Add(key);
         }
+        var redactedFreeText = !includeFreeTextInPreview && freeTextIndexes.Count > 0;
+        if (redactedFreeText)
+        {
+            foreach (var index in freeTextIndexes) previewArgs[index] = "••••••";
+        }
         var preview = "wslc " + ContainerCommandPreview.Format(previewArgs);
-        if (redactedKeys.Count > 0)
-            preview += "   # 已脱敏：执行前需补充隐藏值；预览不可直接执行";
+        if (redactedKeys.Count > 0 && redactedFreeText)
+            preview += "   # 已脱敏：环境变量值与命令/参数等自由文本已隐藏；执行前需补充隐藏值；预览不可直接执行";
+        else if (redactedKeys.Count > 0)
+            preview += "   # 已脱敏：环境变量值已隐藏；执行前需补充隐藏值；预览不可直接执行";
+        else if (redactedFreeText)
+            preview += "   # 已脱敏：命令/参数/标签/健康检查命令已隐藏；可在预览区勾选显示自由文本；预览不可直接执行";
 
-        return new ContainerCommandPlan(args, preview, redactedKeys.Count > 0, redactedKeys);
+        return new ContainerCommandPlan(args, preview, redactedKeys.Count > 0 || redactedFreeText,
+            redactedKeys, redactedFreeText);
     }
 
-    public static ContainerCommandPlan BuildPreview(ContainerCreateOptions options, bool run) =>
-        Build(options, run, CidFilePreviewPlaceholder);
+    public static ContainerCommandPlan BuildPreview(
+        ContainerCreateOptions options, bool run, bool includeFreeTextInPreview = false) =>
+        Build(options, run, CidFilePreviewPlaceholder, includeFreeTextInPreview);
 
     public static string BuildPortSpec(ContainerPortMapping port)
     {
@@ -215,4 +242,5 @@ public sealed record ContainerCommandPlan(
     IReadOnlyList<string> Arguments,
     string PreviewText,
     bool IsRedacted,
-    IReadOnlyList<string> RedactedEnvironmentKeys);
+    IReadOnlyList<string> RedactedEnvironmentKeys,
+    bool RedactedFreeText = false);

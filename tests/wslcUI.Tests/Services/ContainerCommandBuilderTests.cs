@@ -80,9 +80,11 @@ public class ContainerCommandBuilderTests
         var env = GetOptionValues(plan.Arguments, "-e");
         Assert.Equal(new[] { "TOKEN=abc=def=ghi", "EMPTY=", "SPACED=  a b  " }, env);
         Assert.True(plan.IsRedacted);
-        Assert.Equal(new[] { "TOKEN" }, plan.RedactedEnvironmentKeys);
+        Assert.Equal(new[] { "TOKEN", "EMPTY", "SPACED" }, plan.RedactedEnvironmentKeys);
         Assert.DoesNotContain("abc=def=ghi", plan.PreviewText);
+        Assert.DoesNotContain("a b", plan.PreviewText);
         Assert.Contains("TOKEN=••••••", plan.PreviewText);
+        Assert.Contains("SPACED=••••••", plan.PreviewText);
         Assert.Contains("已脱敏", plan.PreviewText);
     }
 
@@ -161,6 +163,43 @@ public class ContainerCommandBuilderTests
         Assert.Equal("'a''b'", ContainerCommandPreview.QuotePowerShell("a'b"));
         Assert.Equal("'line1`nline2'", ContainerCommandPreview.QuotePowerShell("line1\nline2"));
         Assert.Contains("'value with space'", ContainerCommandPreview.Format(new[] { "run", "value with space" }));
+    }
+
+    [Fact]
+    public void FreeText_IsHiddenInPreviewByDefault_AndOnlyShownOnExplicitChoice_WhileArgumentsStayExact()
+    {
+        var options = Minimal();
+        options.Entrypoint = "/bin/entry-secret";
+        options.Command = "/usr/bin/cmd-secret";
+        options.CommandArguments = new List<string> { "arg-secret", "--flag" };
+        options.Labels = new List<string> { "label=label-secret" };
+        options.HealthCheckCommand = "curl health-secret";
+        options.EnvironmentVariables = new()
+        {
+            new() { Key = "TOKEN", Value = "env-secret", IsSensitive = false },
+        };
+
+        var hidden = ContainerCommandBuilder.BuildPreview(options, run: true);
+        Assert.True(hidden.IsRedacted);
+        Assert.True(hidden.RedactedFreeText);
+        foreach (var secret in new[] { "entry-secret", "cmd-secret", "arg-secret", "label-secret", "health-secret", "env-secret" })
+            Assert.DoesNotContain(secret, hidden.PreviewText);
+        Assert.Contains("••••••", hidden.PreviewText);
+        Assert.Contains("/bin/entry-secret", hidden.Arguments);
+        Assert.Contains("/usr/bin/cmd-secret", hidden.Arguments);
+        Assert.Contains("arg-secret", hidden.Arguments);
+        Assert.Contains("label=label-secret", hidden.Arguments);
+        Assert.Contains("curl health-secret", hidden.Arguments);
+
+        var shown = ContainerCommandBuilder.BuildPreview(options, run: true, includeFreeTextInPreview: true);
+        Assert.True(shown.IsRedacted); // 环境变量值仍隐藏
+        Assert.False(shown.RedactedFreeText);
+        Assert.Contains("entry-secret", shown.PreviewText);
+        Assert.Contains("cmd-secret", shown.PreviewText);
+        Assert.Contains("label-secret", shown.PreviewText);
+        Assert.Contains("health-secret", shown.PreviewText);
+        Assert.DoesNotContain("env-secret", shown.PreviewText);
+        Assert.Contains("TOKEN=••••••", shown.PreviewText);
     }
 
     [Fact]

@@ -21,11 +21,23 @@ public sealed partial class ContainerCreateViewModel : ObservableObject, IDispos
 {
     private readonly IWslcClient _client;
     private readonly MainViewModel _shell;
+    private readonly ContainerTemplateStore _templateStore;
     private List<ImageInfo> _allImages = new();
     private bool _initializing = true;
     private bool _suppressImageText;
+    private bool _suppressConfigEvents;
+    private bool _suppressDirty;
+    private bool _formDirty;
     private bool _imageSelectionInvalid;
     private string? _labelParseError;
+    private ContainerTemplateImageSnapshot? _pendingTemplateImage;
+    private string _templateImageIssue = "";
+    private string _templateExtraWarnings = "";
+    private bool _templateConfirmationRequired;
+    private bool _templateConfirmed;
+    private ContainerTemplate? _pendingLoadTemplate;
+    private ContainerTemplate? _pendingDeleteTemplate;
+    private ContainerTemplate? _renamingTemplate;
     private ContainerCreateOptions? _currentOptions;
     private bool _lastValidationValid;
     private bool _forceBlockSubmit;
@@ -61,6 +73,7 @@ public sealed partial class ContainerCreateViewModel : ObservableObject, IDispos
     public ObservableCollection<ContainerPortMapping> PortMappings { get; } = new();
     public ObservableCollection<ContainerVolumeMapping> VolumeMappings { get; } = new();
     public ObservableCollection<ContainerEnvironmentVariable> EnvironmentVariables { get; } = new();
+    public ObservableCollection<ContainerTemplate> Templates { get; } = new();
 
     // ---------------- 基本配置 ----------------
     [ObservableProperty] public partial string ImageSearchText { get; set; } = "";
@@ -113,11 +126,12 @@ public sealed partial class ContainerCreateViewModel : ObservableObject, IDispos
     // ---------------- 预览 / 校验 / 操作状态 ----------------
     [ObservableProperty] public partial int PreviewModeIndex { get; set; } = 1;
     public bool PreviewRunMode => PreviewModeIndex == 1;
+    [ObservableProperty] public partial bool PreviewShowFreeText { get; set; }
     [ObservableProperty] public partial string PreviewText { get; set; } = "";
     [ObservableProperty] public partial bool PreviewIsRedacted { get; set; }
     public string PreviewNote => PreviewIsRedacted
-        ? "预览已对敏感环境变量脱敏；复制内容不可直接执行，需补充隐藏值。实际执行不解析此字符串。"
-        : "预览仅用于查看/复制；实际执行使用结构化参数，不解析此字符串。";
+        ? "预览已隐藏环境变量值，并默认隐藏命令/参数/Entrypoint/标签/健康检查命令等自由文本；勾选“在预览中显示自由文本”才会显示原文（可能含敏感值）。复制内容不可直接执行，需补充隐藏值。实际执行不解析此字符串。"
+        : "预览仅用于查看/复制；命令/参数等自由文本会显示在预览中，请勿填写敏感值。实际执行使用结构化参数，不解析此字符串。";
 
     [ObservableProperty] public partial string ImageError { get; set; } = "";
     [ObservableProperty] public partial string NameError { get; set; } = "";
@@ -141,6 +155,38 @@ public sealed partial class ContainerCreateViewModel : ObservableObject, IDispos
     [ObservableProperty] public partial bool IsOperationMessageOpen { get; set; }
     [ObservableProperty] public partial InfoBarSeverity OperationSeverity { get; set; } = InfoBarSeverity.Informational;
 
+    // ---------------- 模板面板 / 确认状态 ----------------
+    [ObservableProperty] public partial bool IsTemplatePanelOpen { get; set; }
+    [ObservableProperty] public partial bool IsTemplateBusy { get; set; }
+    public bool CanEditTemplates => !IsSubmitting && !IsTemplateBusy;
+    [ObservableProperty] public partial string NewTemplateName { get; set; } = "";
+    [ObservableProperty] public partial bool IncludeFreeTextInTemplate { get; set; }
+    [ObservableProperty] public partial string TemplateNameError { get; set; } = "";
+    [ObservableProperty] public partial string TemplateMessage { get; set; } = "";
+    [ObservableProperty] public partial string TemplateLoadIssues { get; set; } = "";
+    [ObservableProperty] public partial bool IsTemplateConfirmationOpen { get; set; }
+    [ObservableProperty] public partial string TemplateConfirmationText { get; set; } = "";
+    [ObservableProperty] public partial bool IsTemplateNoticeOpen { get; set; }
+    [ObservableProperty] public partial string TemplateNotice { get; set; } = "";
+    [ObservableProperty] public partial bool IsLoadReplaceConfirmOpen { get; set; }
+    [ObservableProperty] public partial string PendingLoadTemplateName { get; set; } = "";
+    [ObservableProperty] public partial bool IsDeleteConfirmOpen { get; set; }
+    [ObservableProperty] public partial string PendingDeleteTemplateName { get; set; } = "";
+    public string LoadReplaceConfirmMessage =>
+        $"当前表单有未保存的输入。加载模板「{PendingLoadTemplateName}」将替换当前表单（不会自动创建容器）。";
+    public string DeleteConfirmMessage =>
+        $"确定删除模板「{PendingDeleteTemplateName}」？此操作不可撤销。";
+    [ObservableProperty] public partial bool IsRenameOpen { get; set; }
+    [ObservableProperty] public partial string RenamingTemplateName { get; set; } = "";
+    [ObservableProperty] public partial string RenameTemplateName { get; set; } = "";
+    [ObservableProperty] public partial string RenameTemplateError { get; set; } = "";
+
+    partial void OnPendingLoadTemplateNameChanged(string value) =>
+        OnPropertyChanged(nameof(LoadReplaceConfirmMessage));
+
+    partial void OnPendingDeleteTemplateNameChanged(string value) =>
+        OnPropertyChanged(nameof(DeleteConfirmMessage));
+
     public IntPtr OwnerHandle { get; set; }
 
     /// <summary>成功创建（或已确认部分创建）后请求关闭窗口并回到主界面。</summary>
@@ -149,10 +195,12 @@ public sealed partial class ContainerCreateViewModel : ObservableObject, IDispos
     public event EventHandler? OperationFinished;
 
     public ContainerCreateViewModel(IWslcClient client, MainViewModel shell,
-        ImageInfo? prefillImage = null, string? prefillReference = null)
+        ImageInfo? prefillImage = null, string? prefillReference = null,
+        ContainerTemplateStore? templateStore = null)
     {
         _client = client ?? throw new ArgumentNullException(nameof(client));
         _shell = shell ?? throw new ArgumentNullException(nameof(shell));
+        _templateStore = templateStore ?? ContainerTemplateStore.CreateDefault();
         _shell.PropertyChanged += OnShellPropertyChanged;
         HookCollection(PortMappings);
         HookCollection(VolumeMappings);
@@ -169,6 +217,8 @@ public sealed partial class ContainerCreateViewModel : ObservableObject, IDispos
         }
 
         _initializing = false;
+        // 从镜像/构建入口带入的预填镜像也属于当前表单输入，加载模板前应先确认替换。
+        _formDirty = prefillImage is not null || !string.IsNullOrWhiteSpace(prefillReference);
         ValidateNow();
         UpdatePreview();
     }
@@ -197,8 +247,15 @@ public sealed partial class ContainerCreateViewModel : ObservableObject, IDispos
             OnPropertyChanged(nameof(PreviewNote));
             return;
         }
+        if (e.PropertyName is nameof(IsSubmitting) or nameof(IsTemplateBusy))
+        {
+            OnPropertyChanged(nameof(CanEditTemplates));
+            RecomputeCanSubmit();
+        }
         if (e.PropertyName == nameof(PreviewModeIndex))
             OnPropertyChanged(nameof(PreviewRunMode));
+        if (e.PropertyName == nameof(PreviewShowFreeText))
+            UpdatePreview();
         if (InputProperties.Contains(e.PropertyName))
             OnConfigChanged();
     }
@@ -211,7 +268,8 @@ public sealed partial class ContainerCreateViewModel : ObservableObject, IDispos
 
     private void OnConfigChanged()
     {
-        if (_initializing || _disposed) return;
+        if (_initializing || _disposed || _suppressConfigEvents) return;
+        if (!_suppressDirty) _formDirty = true;
         _forceBlockSubmit = false;
         ValidateNow();
         UpdatePreview();
@@ -227,7 +285,10 @@ public sealed partial class ContainerCreateViewModel : ObservableObject, IDispos
         var networks = _shell.Networks.Select(n => n.Name).Where(n => !string.IsNullOrWhiteSpace(n)).Distinct(StringComparer.Ordinal).ToList();
         NetworkOptions.Clear();
         foreach (var n in networks) NetworkOptions.Add(n);
-        if (SelectedNetwork is not null && !NetworkOptions.Contains(SelectedNetwork)) SelectedNetwork = null;
+        // 保留当前选择（即使后端列表暂时没有它），让校验器给出“网络不存在”的可操作错误，
+        // 而不是静默清空后落到引擎默认网络。
+        if (!string.IsNullOrWhiteSpace(SelectedNetwork) && !NetworkOptions.Contains(SelectedNetwork))
+            NetworkOptions.Add(SelectedNetwork);
 
         var volumes = _shell.Volumes.Select(v => v.Name).Where(v => !string.IsNullOrWhiteSpace(v)).Distinct(StringComparer.Ordinal).ToList();
         VolumeOptions.Clear();
@@ -267,7 +328,7 @@ public sealed partial class ContainerCreateViewModel : ObservableObject, IDispos
     partial void OnImageSearchTextChanged(string value)
     {
         UpdateFilteredImages(value);
-        if (_suppressImageText || _initializing) return;
+        if (_suppressImageText || _initializing || _suppressConfigEvents) return;
         ResolveImageText(value);
     }
 
@@ -275,6 +336,8 @@ public sealed partial class ContainerCreateViewModel : ObservableObject, IDispos
     {
         var text = value.Trim();
         _imageSelectionInvalid = false;
+        _templateImageIssue = "";
+        _pendingTemplateImage = null;
         if (SelectedImage is not null &&
             string.Equals(SelectedImage.Reference, text, StringComparison.Ordinal))
         {
@@ -298,6 +361,8 @@ public sealed partial class ContainerCreateViewModel : ObservableObject, IDispos
     public void SelectImage(ImageInfo image)
     {
         ArgumentNullException.ThrowIfNull(image);
+        _templateImageIssue = "";
+        _pendingTemplateImage = null;
         _suppressImageText = true;
         try
         {
@@ -313,6 +378,11 @@ public sealed partial class ContainerCreateViewModel : ObservableObject, IDispos
 
     private void UpdateImageHint()
     {
+        if (!string.IsNullOrEmpty(_templateImageIssue))
+        {
+            ImageHint = "模板镜像需要重新确认：" + _templateImageIssue;
+            return;
+        }
         if (SelectedImage is { } image)
         {
             ImageHint = $"{image.SourceDetail} · {(image.IsRunnable ? "可以直接创建容器" : image.RunUnavailableReason)}";
@@ -335,16 +405,531 @@ public sealed partial class ContainerCreateViewModel : ObservableObject, IDispos
     private async Task RefreshResourcesAsync()
     {
         if (IsSubmitting || _shell.IsBusy) return;
-        var errors = new List<string>();
-        try { await _shell.RefreshImagesAsync(); } catch (Exception ex) { errors.Add($"镜像：{ex.Message}"); }
-        try { await _shell.RefreshNetworksAsync(); } catch (Exception ex) { errors.Add($"网络：{ex.Message}"); }
-        try { await _shell.RefreshVolumesAsync(); } catch (Exception ex) { errors.Add($"卷：{ex.Message}"); }
-        try { await _shell.RefreshContainersAsync(); } catch (Exception ex) { errors.Add($"容器：{ex.Message}"); }
+        var (imageFailed, imageError, errors) = await RefreshResourcesCoreAsync();
         LoadResourcesFromShell();
+        RetryPendingTemplateImageResolution(imageFailed, imageError);
         OperationMessage = errors.Count == 0 ? "资源列表已刷新。" : "部分资源刷新失败：" + string.Join("；", errors);
         OperationSeverity = errors.Count == 0 ? InfoBarSeverity.Informational : InfoBarSeverity.Warning;
         IsOperationMessageOpen = true;
-        OnConfigChanged();
+        // 刷新资源不应把表单标记为“有未保存输入”，也不应解除结果待确认的提交锁。
+        if (!_initializing && !_disposed)
+        {
+            ValidateNow();
+            UpdatePreview();
+        }
+    }
+
+    private async Task<(bool ImageFailed, string ImageError, List<string> Errors)> RefreshResourcesCoreAsync()
+    {
+        var errors = new List<string>();
+        var imageFailed = false;
+        var imageError = "";
+        try { await _shell.RefreshImagesAsync(); }
+        catch (Exception ex) { imageFailed = true; imageError = ex.Message; errors.Add($"镜像：{ex.Message}"); }
+        try { await _shell.RefreshNetworksAsync(); } catch (Exception ex) { errors.Add($"网络：{ex.Message}"); }
+        try { await _shell.RefreshVolumesAsync(); } catch (Exception ex) { errors.Add($"卷：{ex.Message}"); }
+        try { await _shell.RefreshContainersAsync(); } catch (Exception ex) { errors.Add($"容器：{ex.Message}"); }
+        return (imageFailed, imageError, errors);
+    }
+
+    // ---------------- 配置模板保存 / 加载 / 管理 ----------------
+
+    [RelayCommand]
+    private void OpenTemplatePanel()
+    {
+        if (IsSubmitting) return;
+        IsTemplatePanelOpen = true;
+        ReloadTemplatesCore(clearMessage: true);
+    }
+
+    [RelayCommand]
+    private void CloseTemplatePanel()
+    {
+        IsTemplatePanelOpen = false;
+        IsLoadReplaceConfirmOpen = false;
+        IsDeleteConfirmOpen = false;
+        IsRenameOpen = false;
+        _pendingLoadTemplate = null;
+        _pendingDeleteTemplate = null;
+        _renamingTemplate = null;
+        RenameTemplateError = "";
+    }
+
+    private void ReloadTemplatesCore(bool clearMessage = true)
+    {
+        var load = _templateStore.LoadAll();
+        Templates.Clear();
+        foreach (var template in load.Templates) Templates.Add(template);
+        TemplateLoadIssues = load.Issues.Count == 0
+            ? ""
+            : "有模板文件无法读取（已跳过，未覆盖原文件）：\n" +
+              string.Join("\n", load.Issues.Select(i =>
+                  string.IsNullOrWhiteSpace(i.FileName) ? i.Message : $"{i.FileName}：{i.Message}"));
+        if (clearMessage)
+        {
+            TemplateMessage = "";
+            TemplateNameError = "";
+            RenameTemplateError = "";
+        }
+    }
+
+    private ContainerTemplate BuildTemplateFromForm(string name, bool includeFreeText)
+    {
+        var options = BuildOptions();
+        var imageSnapshot = options.Image is not null
+            ? ContainerTemplateImageSnapshot.FromImage(options.Image)
+            : string.IsNullOrWhiteSpace(options.ImageReference)
+                ? null
+                : ManualImageSnapshot(options.ImageReference);
+        return new ContainerTemplate
+        {
+            SchemaVersion = ContainerTemplateSchemaMigrator.CurrentVersion,
+            Id = Guid.NewGuid().ToString("N"),
+            Name = name,
+            Image = imageSnapshot,
+            ContainerName = options.ContainerName,
+            Hostname = options.Hostname,
+            WorkingDirectory = options.WorkingDirectory,
+            User = options.User,
+            Command = includeFreeText ? options.Command : "",
+            CommandArguments = includeFreeText ? options.CommandArguments.ToList() : new(),
+            Entrypoint = includeFreeText ? options.Entrypoint : "",
+            Network = options.Network,
+            NetworkAliases = options.NetworkAliases.ToList(),
+            StaticIPv4 = options.StaticIPv4,
+            PortMappings = options.PortMappings.Select(p => new ContainerTemplatePortMapping
+            {
+                HostAddress = p.HostAddress,
+                HostPort = p.HostPort,
+                ContainerPort = p.ContainerPort,
+                Protocol = p.Protocol,
+            }).ToList(),
+            PublishAllExposedPorts = options.PublishAllExposedPorts,
+            VolumeMappings = options.VolumeMappings.Select(v => new ContainerTemplateVolumeMapping
+            {
+                Kind = v.Kind,
+                Source = v.Source,
+                Target = v.Target,
+                ReadOnly = v.ReadOnly,
+            }).ToList(),
+            TmpfsMounts = options.TmpfsMounts.ToList(),
+            // 永不写入环境变量值：只保存键名与敏感标记。
+            EnvironmentKeys = options.EnvironmentVariables
+                .Where(e => !string.IsNullOrWhiteSpace(e.Key))
+                .Select(e => new ContainerTemplateEnvironmentKey
+                {
+                    Key = e.Key.Trim(),
+                    IsSensitive = e.IsSensitive,
+                })
+                .ToList(),
+            EnvironmentFile = options.EnvironmentFile,
+            Labels = includeFreeText ? options.Labels.ToList() : new(),
+            CpuLimit = options.CpuLimit,
+            MemoryAmount = MemoryAmount.Trim(),
+            MemoryUnit = NormalizeUiUnit(MemoryUnit, "M"),
+            ShmAmount = ShmAmount.Trim(),
+            ShmUnit = NormalizeUiUnit(ShmUnit, "M"),
+            GpuDevices = options.GpuDevices,
+            DnsServers = options.DnsServers.ToList(),
+            RestartPolicy = RestartPolicyToString(options.RestartPolicy),
+            RestartMaxRetries = options.RestartMaxRetries,
+            StopTimeout = options.StopTimeout,
+            AutoRemove = options.AutoRemove,
+            PullPolicy = PullPolicyToString(options.PullPolicy),
+            HealthCheckCommand = includeFreeText ? options.HealthCheckCommand : "",
+            HealthInterval = includeFreeText ? options.HealthInterval : "",
+            HealthTimeout = includeFreeText ? options.HealthTimeout : "",
+            HealthRetries = includeFreeText ? options.HealthRetries : "",
+            HealthStartPeriod = includeFreeText ? options.HealthStartPeriod : "",
+            DisableHealthCheck = options.DisableHealthCheck,
+            IncludeFreeText = includeFreeText,
+        };
+    }
+
+    private static ContainerTemplateImageSnapshot ManualImageSnapshot(string reference)
+    {
+        var (repo, tag) = ImageIdentity.SplitReference(reference);
+        return new ContainerTemplateImageSnapshot
+        {
+            Reference = reference.Trim(),
+            Repository = repo,
+            Tag = tag,
+            SourceKind = ImageSourceKind.CliDefaultSession,
+            Session = "default",
+            Id = "",
+            Digest = "",
+        };
+    }
+
+    private static string NormalizeUiUnit(string? unit, string fallback) =>
+        string.Equals(unit?.Trim(), "G", StringComparison.OrdinalIgnoreCase) ? "G" : fallback;
+
+    private static string RestartPolicyToString(ContainerRestartPolicy policy) => policy switch
+    {
+        ContainerRestartPolicy.OnFailure => "on-failure",
+        ContainerRestartPolicy.Always => "always",
+        ContainerRestartPolicy.UnlessStopped => "unless-stopped",
+        _ => "no",
+    };
+
+    private static string PullPolicyToString(ContainerPullPolicy policy) => policy switch
+    {
+        ContainerPullPolicy.Always => "always",
+        ContainerPullPolicy.Never => "never",
+        _ => "missing",
+    };
+
+    [RelayCommand]
+    private void SaveCurrentAsTemplate()
+    {
+        if (IsSubmitting || IsTemplateBusy) return;
+        TemplateMessage = "";
+        var nameError = ContainerTemplateNameValidator.ValidateBasic(NewTemplateName, out var normalizedName);
+        if (nameError.Length > 0)
+        {
+            TemplateNameError = nameError;
+            return;
+        }
+        var imageRef = SelectedImage?.Reference ?? ImageSearchText.Trim();
+        if (string.IsNullOrWhiteSpace(imageRef))
+        {
+            TemplateNameError = "请先选择镜像或填写镜像引用，再保存为模板。";
+            return;
+        }
+        var template = BuildTemplateFromForm(normalizedName, IncludeFreeTextInTemplate);
+        var result = _templateStore.Create(template);
+        if (!result.Success || result.Template is null)
+        {
+            TemplateNameError = result.Error;
+            return;
+        }
+        TemplateNameError = "";
+        NewTemplateName = "";
+        ReloadTemplatesCore(clearMessage: false);
+        TemplateMessage = IncludeFreeTextInTemplate
+            ? $"已保存模板「{result.Template.Name}」。环境变量仅保存键名（值未保存）；命令/参数/Entrypoint/标签/健康检查配置已按本次选择包含。"
+            : $"已保存模板「{result.Template.Name}」。环境变量仅保存键名（值未保存）；命令/参数/Entrypoint/标签/健康检查配置未保存。";
+    }
+
+    public void BeginRename(ContainerTemplate template)
+    {
+        ArgumentNullException.ThrowIfNull(template);
+        if (IsSubmitting || IsTemplateBusy) return;
+        _renamingTemplate = template;
+        RenamingTemplateName = template.Name;
+        RenameTemplateName = template.Name;
+        RenameTemplateError = "";
+        IsRenameOpen = true;
+        IsDeleteConfirmOpen = false;
+        IsLoadReplaceConfirmOpen = false;
+    }
+
+    [RelayCommand]
+    private void ConfirmRename()
+    {
+        if (_renamingTemplate is null) return;
+        var result = _templateStore.Rename(_renamingTemplate.Id, RenameTemplateName);
+        if (!result.Success || result.Template is null)
+        {
+            RenameTemplateError = result.Error;
+            return;
+        }
+        var newName = result.Template.Name;
+        IsRenameOpen = false;
+        _renamingTemplate = null;
+        RenameTemplateError = "";
+        ReloadTemplatesCore(clearMessage: false);
+        TemplateMessage = $"模板已重命名为「{newName}」。";
+    }
+
+    [RelayCommand]
+    private void CancelRename()
+    {
+        IsRenameOpen = false;
+        _renamingTemplate = null;
+        RenameTemplateError = "";
+    }
+
+    public void RequestDelete(ContainerTemplate template)
+    {
+        ArgumentNullException.ThrowIfNull(template);
+        if (IsSubmitting || IsTemplateBusy) return;
+        _pendingDeleteTemplate = template;
+        PendingDeleteTemplateName = template.Name;
+        IsDeleteConfirmOpen = true;
+        IsRenameOpen = false;
+        IsLoadReplaceConfirmOpen = false;
+    }
+
+    [RelayCommand]
+    private void ConfirmDelete()
+    {
+        if (_pendingDeleteTemplate is null) return;
+        var name = _pendingDeleteTemplate.Name;
+        var result = _templateStore.Delete(_pendingDeleteTemplate.Id);
+        IsDeleteConfirmOpen = false;
+        _pendingDeleteTemplate = null;
+        if (!result.Success)
+        {
+            TemplateMessage = result.Error;
+            return;
+        }
+        ReloadTemplatesCore(clearMessage: false);
+        TemplateMessage = $"已删除模板「{name}」。";
+    }
+
+    [RelayCommand]
+    private void CancelDelete()
+    {
+        IsDeleteConfirmOpen = false;
+        _pendingDeleteTemplate = null;
+    }
+
+    public async Task RequestLoadTemplateAsync(ContainerTemplate template)
+    {
+        ArgumentNullException.ThrowIfNull(template);
+        if (IsSubmitting || IsTemplateBusy) return;
+        if (_formDirty)
+        {
+            _pendingLoadTemplate = template;
+            PendingLoadTemplateName = template.Name;
+            IsLoadReplaceConfirmOpen = true;
+            IsDeleteConfirmOpen = false;
+            IsRenameOpen = false;
+            return;
+        }
+        await LoadTemplateCoreAsync(template);
+    }
+
+    [RelayCommand]
+    private async Task ConfirmReplaceAndLoadAsync()
+    {
+        var pending = _pendingLoadTemplate;
+        IsLoadReplaceConfirmOpen = false;
+        _pendingLoadTemplate = null;
+        if (pending is not null) await LoadTemplateCoreAsync(pending);
+    }
+
+    [RelayCommand]
+    private void CancelReplaceAndLoad()
+    {
+        IsLoadReplaceConfirmOpen = false;
+        _pendingLoadTemplate = null;
+    }
+
+    private async Task LoadTemplateCoreAsync(ContainerTemplate template)
+    {
+        if (IsSubmitting || IsTemplateBusy || _disposed) return;
+        if (_shell.IsBusy)
+        {
+            TemplateMessage = "主窗口有另一项操作正在进行，请等待完成后再加载模板。";
+            return;
+        }
+        IsTemplateBusy = true;
+        TemplateMessage = "";
+        try
+        {
+            var (imageFailed, imageError, refreshErrors) = await RefreshResourcesCoreAsync();
+            if (_disposed) return;
+            LoadResourcesFromShell();
+            ApplyTemplate(template, imageFailed, imageError, refreshErrors);
+            IsTemplatePanelOpen = false;
+        }
+        finally
+        {
+            IsTemplateBusy = false;
+        }
+    }
+
+    private void ApplyTemplate(ContainerTemplate template, bool imageRefreshFailed, string imageError,
+        List<string> refreshErrors)
+    {
+        _suppressConfigEvents = true;
+        _suppressDirty = true;
+        try
+        {
+            SelectedImage = null;
+            _imageSelectionInvalid = false;
+            _templateImageIssue = "";
+            _pendingTemplateImage = template.Image;
+            ImageSearchText = template.Image?.Reference ?? "";
+
+            PortMappings.Clear();
+            foreach (var port in template.PortMappings ?? new List<ContainerTemplatePortMapping>())
+            {
+                PortMappings.Add(new ContainerPortMapping
+                {
+                    HostAddress = port.HostAddress ?? "",
+                    HostPort = port.HostPort ?? "",
+                    ContainerPort = port.ContainerPort ?? "80",
+                    Protocol = string.IsNullOrWhiteSpace(port.Protocol) ? "tcp" : port.Protocol,
+                });
+            }
+            VolumeMappings.Clear();
+            foreach (var mount in template.VolumeMappings ?? new List<ContainerTemplateVolumeMapping>())
+            {
+                VolumeMappings.Add(new ContainerVolumeMapping
+                {
+                    Kind = string.IsNullOrWhiteSpace(mount.Kind) ? ContainerVolumeMapping.NamedVolumeKind : mount.Kind,
+                    Source = mount.Source ?? "",
+                    Target = mount.Target ?? "",
+                    ReadOnly = mount.ReadOnly,
+                });
+            }
+            EnvironmentVariables.Clear();
+            foreach (var env in template.EnvironmentKeys ?? new List<ContainerTemplateEnvironmentKey>())
+            {
+                if (string.IsNullOrWhiteSpace(env.Key)) continue;
+                EnvironmentVariables.Add(new ContainerEnvironmentVariable
+                {
+                    Key = env.Key,
+                    Value = "",
+                    IsSensitive = env.IsSensitive,
+                    // 模板不保存值：敏感行初始显示为空的可编辑框，便于重新输入；
+                    // 输入后可点击“隐藏”恢复遮罩，避免首字符输入时控件被折叠。
+                    IsRevealed = env.IsSensitive,
+                    RequiresValueEntry = true,
+                    ValueEntryConfirmed = false,
+                });
+            }
+
+            ContainerName = template.ContainerName ?? "";
+            Hostname = template.Hostname ?? "";
+            WorkingDirectory = template.WorkingDirectory ?? "";
+            User = template.User ?? "";
+            var includeFreeText = template.IncludeFreeText;
+            Command = includeFreeText ? (template.Command ?? "") : "";
+            CommandArgumentsText = includeFreeText
+                ? string.Join("\n", template.CommandArguments ?? new List<string>())
+                : "";
+            Entrypoint = includeFreeText ? (template.Entrypoint ?? "") : "";
+            var templateNetwork = template.Network?.Trim() ?? "";
+            if (templateNetwork.Length > 0 && !NetworkOptions.Contains(templateNetwork))
+                NetworkOptions.Add(templateNetwork);
+            SelectedNetwork = templateNetwork.Length == 0 ? null : templateNetwork;
+            NetworkAliasesText = string.Join("\n", template.NetworkAliases ?? new List<string>());
+            StaticIPv4 = template.StaticIPv4 ?? "";
+            PublishAllExposedPorts = template.PublishAllExposedPorts;
+            TmpfsText = string.Join("\n", template.TmpfsMounts ?? new List<string>());
+            EnvironmentFile = template.EnvironmentFile ?? "";
+            LabelsText = includeFreeText ? string.Join("\n", template.Labels ?? new List<string>()) : "";
+            CpuLimit = template.CpuLimit ?? "";
+            MemoryAmount = template.MemoryAmount ?? "";
+            MemoryUnit = NormalizeUiUnit(template.MemoryUnit, "M");
+            ShmAmount = template.ShmAmount ?? "";
+            ShmUnit = NormalizeUiUnit(template.ShmUnit, "M");
+            GpuDevices = template.GpuDevices ?? "";
+            DnsText = string.Join("\n", template.DnsServers ?? new List<string>());
+            RestartPolicy = template.RestartPolicy is "on-failure" or "always" or "unless-stopped"
+                ? template.RestartPolicy
+                : "no";
+            RestartMaxRetries = template.RestartMaxRetries ?? "";
+            StopTimeout = template.StopTimeout ?? "";
+            AutoRemove = template.AutoRemove;
+            PullPolicy = template.PullPolicy is "always" or "never" ? template.PullPolicy : "missing";
+            HealthCheckCommand = includeFreeText ? (template.HealthCheckCommand ?? "") : "";
+            HealthInterval = includeFreeText ? (template.HealthInterval ?? "") : "";
+            HealthTimeout = includeFreeText ? (template.HealthTimeout ?? "") : "";
+            HealthRetries = includeFreeText ? (template.HealthRetries ?? "") : "";
+            HealthStartPeriod = includeFreeText ? (template.HealthStartPeriod ?? "") : "";
+            DisableHealthCheck = template.DisableHealthCheck;
+
+            _templateExtraWarnings = BuildTemplateExtraWarnings(refreshErrors);
+            var resolution = ContainerTemplateImageResolver.Resolve(
+                template.Image, _allImages, imageRefreshFailed, imageError);
+            ApplyImageResolution(resolution);
+
+            _templateConfirmationRequired = true;
+            _templateConfirmed = false;
+            IsTemplateConfirmationOpen = true;
+            TemplateConfirmationText =
+                "模板已加载。请核对容器名称、固定宿主机端口、网络、卷、镜像与宿主机路径；确认后才会启用创建按钮。模板不会自动创建容器。";
+            TemplateNotice = BuildTemplateNotice(template, resolution);
+            IsTemplateNoticeOpen = true;
+        }
+        finally
+        {
+            _suppressConfigEvents = false;
+            _suppressDirty = false;
+            // 模板加载后的表单仍属于未保存的用户输入；再次加载其他模板前应确认替换。
+            _formDirty = true;
+        }
+        UpdateFilteredImages(ImageSearchText);
+        UpdateImageHint();
+        ValidateNow();
+        UpdatePreview();
+    }
+
+    private static string BuildTemplateExtraWarnings(IReadOnlyList<string> refreshErrors)
+    {
+        var others = refreshErrors
+            .Where(e => !e.StartsWith("镜像：", StringComparison.Ordinal))
+            .ToList();
+        return others.Count == 0
+            ? ""
+            : "部分资源列表刷新失败：" + string.Join("；", others) +
+              "。模板中的网络、卷、端口或路径可能尚未完成核对，请刷新资源后确认。";
+    }
+
+    private static string BuildTemplateNotice(ContainerTemplate template, ContainerTemplateImageResolution resolution)
+    {
+        var lines = new List<string>
+        {
+            $"已加载模板「{template.Name}」。请核对容器名称、固定宿主机端口、网络、卷与宿主机路径；点击“确认模板配置”后才能创建。",
+        };
+        if (template.EnvironmentKeys.Count > 0)
+        {
+            var keys = template.EnvironmentKeys.Select(e => e.Key).Where(k => !string.IsNullOrWhiteSpace(k)).ToList();
+            var shown = string.Join("、", keys.Take(6));
+            lines.Add($"环境变量只保存了键名（{shown}{(keys.Count > 6 ? " 等" : "")}），值未保存；请逐项重新输入，留空请点击“使用空值”。");
+        }
+        lines.Add(template.IncludeFreeText
+            ? "命令/参数/Entrypoint/标签/健康检查配置已按保存时选择包含在模板中。"
+            : "命令/参数/Entrypoint/标签/健康检查配置默认未保存，请按需重新填写。");
+        lines.Add("镜像复验：" + resolution.Message);
+        return string.Join("\n", lines);
+    }
+
+    private void ApplyImageResolution(ContainerTemplateImageResolution resolution)
+    {
+        if (resolution.IsUsable && resolution.CurrentImage is { } current)
+        {
+            SelectedImage = current;
+            ImageSearchText = current.Reference;
+            _imageSelectionInvalid = false;
+            _templateImageIssue = "";
+            UpdateFilteredImages(current.Reference);
+        }
+        else
+        {
+            SelectedImage = null;
+            _imageSelectionInvalid = false;
+            _templateImageIssue = resolution.Message;
+        }
+        UpdateImageHint();
+    }
+
+    private void RetryPendingTemplateImageResolution(bool imageRefreshFailed, string imageError)
+    {
+        if (_pendingTemplateImage is null) return;
+        var resolution = ContainerTemplateImageResolver.Resolve(
+            _pendingTemplateImage, _allImages, imageRefreshFailed, imageError);
+        _suppressConfigEvents = true;
+        try { ApplyImageResolution(resolution); }
+        finally { _suppressConfigEvents = false; }
+        if (resolution.IsUsable && IsTemplateNoticeOpen)
+            TemplateNotice += "\n镜像复验更新：" + resolution.Message;
+        ValidateNow();
+        UpdatePreview();
+    }
+
+    [RelayCommand]
+    private void ConfirmTemplateConfiguration()
+    {
+        if (IsSubmitting || IsTemplateBusy) return;
+        _templateConfirmed = true;
+        IsTemplateConfirmationOpen = false;
+        ValidateNow();
     }
 
     // ---------------- 集合编辑命令 ----------------
@@ -568,8 +1153,19 @@ public sealed partial class ContainerCreateViewModel : ObservableObject, IDispos
             Add(GroupOf(issue.Field), issue.Message);
         if (_imageSelectionInvalid && !groups.ContainsKey("Image"))
             Add("Image", "存在多个来源的同名镜像，请从下拉列表明确选择；或所选镜像已不在当前列表中。");
+        if (!string.IsNullOrEmpty(_templateImageIssue))
+            Add("Image", _templateImageIssue);
         if (!string.IsNullOrEmpty(_labelParseError))
             Add("Labels", _labelParseError);
+        var unconfirmedEnvKeys = EnvironmentVariables
+            .Where(e => e.RequiresValueEntry && !e.ValueEntryConfirmed)
+            .Select(e => e.Key?.Trim() ?? "")
+            .Where(k => k.Length > 0)
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+        if (unconfirmedEnvKeys.Count > 0)
+            Add("Environment",
+                $"模板未保存环境变量值，请重新输入或点击“使用空值”确认：{string.Join("、", unconfirmedEnvKeys)}。");
 
         string Join(string key) => groups.TryGetValue(key, out var list) ? string.Join("；", list) : "";
         ImageError = Join("Image");
@@ -587,15 +1183,22 @@ public sealed partial class ContainerCreateViewModel : ObservableObject, IDispos
             ImageError, NameError, BasicError, PortError, NetworkError, MountError,
             EnvError, LabelsError, ResourceError, AdvancedError,
         }.Where(s => !string.IsNullOrWhiteSpace(s)));
-        WarningsSummary = string.Join("\n", validation.Warnings.Select(w => w.Message));
-        HasWarnings = validation.Warnings.Count > 0;
-        _lastValidationValid = validation.IsValid && !_imageSelectionInvalid && string.IsNullOrEmpty(_labelParseError);
+        var warningLines = validation.Warnings.Select(w => w.Message).ToList();
+        if (!string.IsNullOrWhiteSpace(_templateExtraWarnings))
+            warningLines.Insert(0, _templateExtraWarnings);
+        WarningsSummary = string.Join("\n", warningLines);
+        HasWarnings = warningLines.Count > 0;
+        _lastValidationValid = validation.IsValid && !_imageSelectionInvalid &&
+                               string.IsNullOrEmpty(_labelParseError) &&
+                               string.IsNullOrEmpty(_templateImageIssue) &&
+                               unconfirmedEnvKeys.Count == 0;
         RecomputeCanSubmit();
     }
 
     private void RecomputeCanSubmit()
     {
-        CanSubmit = _lastValidationValid && !IsSubmitting && !_shell.IsBusy && !_forceBlockSubmit;
+        CanSubmit = _lastValidationValid && !IsSubmitting && !_shell.IsBusy && !_forceBlockSubmit &&
+                    !IsTemplateBusy && (!_templateConfirmationRequired || _templateConfirmed);
     }
 
     private void UpdatePreview()
@@ -603,7 +1206,7 @@ public sealed partial class ContainerCreateViewModel : ObservableObject, IDispos
         var options = _currentOptions ?? BuildOptions();
         try
         {
-            var plan = ContainerCommandBuilder.BuildPreview(options, PreviewRunMode);
+            var plan = ContainerCommandBuilder.BuildPreview(options, PreviewRunMode, PreviewShowFreeText);
             PreviewText = plan.PreviewText;
             PreviewIsRedacted = plan.IsRedacted;
         }
@@ -731,7 +1334,9 @@ public sealed partial class ContainerCreateViewModel : ObservableObject, IDispos
 
             shouldClose = result.Created && result.Outcome is not ContainerCreateOutcome.Failed
                 and not ContainerCreateOutcome.ValidationFailed;
-            if (!shouldClose && result.Outcome == ContainerCreateOutcome.OutcomeUnknown)
+            if (!shouldClose &&
+                (result.Outcome == ContainerCreateOutcome.OutcomeUnknown ||
+                 (result.RequiresReconciliation && !result.Created)))
                 _forceBlockSubmit = true;
         }
         finally

@@ -2,6 +2,7 @@ using System.ComponentModel;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
 using wslcUI.Models;
 using wslcUI.Services;
 using wslcUI.ViewModels;
@@ -20,7 +21,8 @@ public sealed partial class ContainerCreateWindow : Window
     public ContainerCreateWindow(MainViewModel shell, ImageInfo? prefillImage = null, string? prefillReference = null)
     {
         ViewModel = new ContainerCreateViewModel(
-            App.Services.GetRequiredService<IWslcClient>(), shell, prefillImage, prefillReference);
+            App.Services.GetRequiredService<IWslcClient>(), shell, prefillImage, prefillReference,
+            App.Services.GetRequiredService<ContainerTemplateStore>());
         this.InitializeComponent();
         this.Title = "创建容器 — wslcUI";
         this.AppWindow.Resize(new Windows.Graphics.SizeInt32(1000, 860));
@@ -139,5 +141,37 @@ public sealed partial class ContainerCreateWindow : Window
     {
         if (ViewModel.PickEnvironmentFileCommand.CanExecute(null))
             await ViewModel.PickEnvironmentFileCommand.ExecuteAsync(null);
+    }
+
+    private async void LoadTemplate_Click(object sender, RoutedEventArgs e)
+    {
+        if (((FrameworkElement)sender).DataContext is ContainerTemplate template)
+            await ViewModel.RequestLoadTemplateAsync(template);
+    }
+
+    private void RenameTemplate_Click(object sender, RoutedEventArgs e)
+    {
+        if (((FrameworkElement)sender).DataContext is ContainerTemplate template)
+            ViewModel.BeginRename(template);
+    }
+
+    private void DeleteTemplate_Click(object sender, RoutedEventArgs e)
+    {
+        if (((FrameworkElement)sender).DataContext is ContainerTemplate template)
+            ViewModel.RequestDelete(template);
+    }
+
+    private void Root_KeyDown(object sender, KeyRoutedEventArgs e)
+    {
+        if (e.Key != Windows.System.VirtualKey.Escape || !ViewModel.IsTemplatePanelOpen) return;
+        if (ViewModel.IsLoadReplaceConfirmOpen)
+            ViewModel.CancelReplaceAndLoadCommand.Execute(null);
+        else if (ViewModel.IsDeleteConfirmOpen)
+            ViewModel.CancelDeleteCommand.Execute(null);
+        else if (ViewModel.IsRenameOpen)
+            ViewModel.CancelRenameCommand.Execute(null);
+        else
+            ViewModel.CloseTemplatePanelCommand.Execute(null);
+        e.Handled = true;
     }
 }
