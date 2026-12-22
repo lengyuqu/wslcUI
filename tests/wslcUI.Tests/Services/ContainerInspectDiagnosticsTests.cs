@@ -314,4 +314,63 @@ public class ContainerInspectDiagnosticsTests
         Assert.Contains("Ports", d.InvalidFields);
         Assert.Equal(ContainerDiagnosticsState.Partial, d.ParsedState);
     }
+
+    /// <summary>
+    /// 静态线索（wslc 3.1.0.0 二进制字段名）提示容器 inspect 可能把 Ports 放在顶层；
+    /// 这是合成兼容夹具，仅证明回退路径，不代表真实容器输出已验证。
+    /// </summary>
+    [Fact]
+    public void TopLevelPorts_Fallback_WhenNetworkSettingsHasNoPorts()
+    {
+        const string json = """
+            [{
+              "Id": "0f1e2d3c4b5a6789abcdef0123456789abcdef0123456789abcdef0123456789",
+              "Name": "/web",
+              "State": {"Status":"running","Running":true,"ExitCode":0},
+              "Ports": {"80/tcp":[{"HostIp":"127.0.0.1","HostPort":"8080"}],"443/tcp":null},
+              "Mounts": []
+            }]
+            """;
+        var d = WslcCli.ParseContainerInspectDetails(json).Diagnostics;
+        Assert.True(d.PortsAvailable);
+        Assert.Equal(2, d.Ports.Count);
+        Assert.Contains(d.Ports, p => p.Display == "127.0.0.1:8080 → 80/tcp");
+        Assert.Contains(d.Ports, p => p.Display == "443/tcp（未发布到宿主）");
+        Assert.DoesNotContain("Ports", d.InvalidFields);
+    }
+
+    /// <summary>
+    /// 静态线索提示 HostConfig 可能携带 Healthcheck；Config.Healthcheck 缺失时回退。
+    /// 合成夹具，真实结构待授权隔离环境验证。
+    /// </summary>
+    [Fact]
+    public void HostConfigHealthcheck_Fallback_WhenConfigHasNoHealthcheck()
+    {
+        const string configured = """
+            [{
+              "Id": "0f1e2d3c4b5a6789abcdef0123456789abcdef0123456789abcdef0123456789",
+              "Name": "/web",
+              "State": {"Status":"running","Running":true,"ExitCode":0},
+              "Config": {"Image":"nginx:latest"},
+              "HostConfig": {"Healthcheck":{"Test":["CMD-SHELL","true"]}},
+              "Mounts": []
+            }]
+            """;
+        var d = WslcCli.ParseContainerInspectDetails(configured).Diagnostics;
+        Assert.Equal(ContainerHealthStatus.Unknown, d.HealthStatus);
+        Assert.NotEqual(ContainerHealthStatus.NotConfigured, d.HealthStatus);
+
+        const string disabled = """
+            [{
+              "Id": "0f1e2d3c4b5a6789abcdef0123456789abcdef0123456789abcdef0123456789",
+              "Name": "/web",
+              "State": {"Status":"running","Running":true,"ExitCode":0},
+              "Config": {"Image":"nginx:latest"},
+              "HostConfig": {"Healthcheck":{"Test":["NONE"]}},
+              "Mounts": []
+            }]
+            """;
+        var d2 = WslcCli.ParseContainerInspectDetails(disabled).Diagnostics;
+        Assert.Equal(ContainerHealthStatus.NotConfigured, d2.HealthStatus);
+    }
 }

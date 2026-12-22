@@ -195,7 +195,7 @@ internal static class ContainerInspectParser
 
         // ---- 健康检查 ----
         var (healthStatus, healthExit, healthCheckedAt, healthStreak, healthMissing, healthInvalid) =
-            ParseHealth(state, hasState, config, hasConfig);
+            ParseHealth(state, hasState, config, hasConfig, host, hasHost);
         if (healthMissing) Miss("Health");
         if (healthInvalid) Bad("Health");
 
@@ -260,6 +260,13 @@ internal static class ContainerInspectParser
         {
             portsAvailable = true;
             ParsePorts(bindings, ports, ref portsInvalid);
+        }
+        else if (TryGetObject(c, "Ports", out var topPorts))
+        {
+            // 静态线索（wslc 3.1.0.0 二进制字段名）显示容器 inspect 可能含顶层 Ports；
+            // 仅在 NetworkSettings.Ports 与 HostConfig.PortBindings 都不可用时回退（待真机确认）。
+            portsAvailable = true;
+            ParsePorts(topPorts, ports, ref portsInvalid);
         }
         if (!portsAvailable) Miss("Ports");
         if (portsInvalid > 0) Bad("Ports");
@@ -336,7 +343,8 @@ internal static class ContainerInspectParser
 
     private static (ContainerHealthStatus Status, int? LastExit, DateTimeOffset? CheckedAt, int? Streak,
         bool Missing, bool Invalid) ParseHealth(
-        JsonElement state, bool hasState, JsonElement config, bool hasConfig)
+        JsonElement state, bool hasState, JsonElement config, bool hasConfig,
+        JsonElement host, bool hasHost)
     {
         var invalid = false;
         if (hasState && TryGetObject(state, "Health", out var health))
@@ -407,7 +415,21 @@ internal static class ContainerInspectParser
         }
 
         // State.Health 缺失或 null：结合 Config.Healthcheck 判断“明确未配置”还是“拿不到”。
-        if (hasConfig && config.TryGetProperty("Healthcheck", out var hc) && hc.ValueKind != JsonValueKind.Null)
+        // 静态线索（wslc 3.1.0.0 二进制字段名）显示 HostConfig 可能也携带 Healthcheck；
+        // Config.Healthcheck 缺失时回退读取 HostConfig.Healthcheck（仍待真实容器确认）。
+        JsonElement hc = default;
+        var hasHealthcheck = false;
+        if (hasConfig && config.TryGetProperty("Healthcheck", out var configHc) && configHc.ValueKind != JsonValueKind.Null)
+        {
+            hc = configHc;
+            hasHealthcheck = true;
+        }
+        else if (hasHost && host.TryGetProperty("Healthcheck", out var hostHc) && hostHc.ValueKind != JsonValueKind.Null)
+        {
+            hc = hostHc;
+            hasHealthcheck = true;
+        }
+        if (hasHealthcheck)
         {
             if (hc.ValueKind != JsonValueKind.Object) return (ContainerHealthStatus.Unavailable, null, null, null, false, true);
             if (!hc.TryGetProperty("Test", out var test) || test.ValueKind == JsonValueKind.Null)

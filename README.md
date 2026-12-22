@@ -1,6 +1,6 @@
 # wslcUI
 
-Windows 原生 UI 的 **WSL 容器 (wslc)** 管理工具。v1.6.0 起**镜像来源显式分离**：SDK Session 镜像继续可见、可删除，但普通用户的默认拉取与**持久化容器创建/运行**统一走 `wslc` CLI 默认会话（方案 A），解决 SDK 与 CLI 命名空间互相不可见导致“拉取的镜像不能直接运行”的问题。容器列举/生命周期、网络/卷 CRUD、stats、镜像构建、交互式终端继续桥接 `wslc` CLI；SDK 保留镜像查询与一次性 `RunAndCaptureAsync`。v1.7.0 在创建容器窗口加入**配置模板**（保存/加载/查看/重命名/删除），模板只保存可复用非敏感配置：**环境变量值永不写入模板**，命令/参数/Entrypoint/标签/健康检查配置默认不保存，加载后重新复验当前镜像并要求确认，不会自动创建容器。**v1.8.0 增加单容器日志查看与实时跟踪**：现有日志抽屉支持最近行数、历史加载、开始/停止跟踪、缓冲区搜索、自动滚动与暂停滚动、清空显示缓冲、容量/丢弃/截断提示；日志目标使用捕获并复验的可信 ID，重试跟踪必须由用户显式触发。**v1.9.0 增加容器详情诊断摘要**：详情面板新增「诊断」分区，展示可信身份、运行状态、退出码/起止时间/重启次数/健康检查安全摘要、镜像/网络/端口/挂载/资源限制，区分加载中、成功、部分可用、未配置、后端不支持、目标失效和查询失败，并提供刷新、查看日志、浏览文件与挂载/概览入口 —— 详见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) 与 [docs/CLI-COMPATIBILITY.md](docs/CLI-COMPATIBILITY.md)。
+Windows 原生 UI 的 **WSL 容器 (wslc)** 管理工具。v1.6.0 起**镜像来源显式分离**：SDK Session 镜像继续可见、可删除，但普通用户的默认拉取与**持久化容器创建/运行**统一走 `wslc` CLI 默认会话（方案 A），解决 SDK 与 CLI 命名空间互相不可见导致“拉取的镜像不能直接运行”的问题。容器列举/生命周期、网络/卷 CRUD、stats、镜像构建、交互式终端继续桥接 `wslc` CLI；SDK 保留镜像查询与一次性 `RunAndCaptureAsync`。v1.7.0 在创建容器窗口加入**配置模板**（保存/加载/查看/重命名/删除），模板只保存可复用非敏感配置：**环境变量值永不写入模板**，命令/参数/Entrypoint/标签/健康检查配置默认不保存，加载后重新复验当前镜像并要求确认，不会自动创建容器。**v1.8.0 增加单容器日志查看与实时跟踪**：现有日志抽屉支持最近行数、历史加载、开始/停止跟踪、缓冲区搜索、自动滚动与暂停滚动、清空显示缓冲、容量/丢弃/截断提示；日志目标使用捕获并复验的可信 ID，重试跟踪必须由用户显式触发。**v1.9.0 增加容器详情诊断摘要**：详情面板新增「诊断」分区，展示可信身份、运行状态、退出码/起止时间/重启次数/健康检查安全摘要、镜像/网络/端口/挂载/资源限制，区分加载中、成功、部分可用、未配置、后端不支持、目标失效和查询失败，并提供刷新、查看日志、浏览文件与挂载/概览入口。**v2.0.0 为发布准备版本（开发分支版本 `2.0.0`，尚未正式发布）**：重写隔离环境真实后端验收脚本（默认拒绝写入、唯一资源身份、写前/写后复验、失败/超时清理、PASS/FAIL/SKIP/NOT RUN 报告与手动恢复信息）并新增 Fake wslc 工具测试；诊断解析补充顶层 `Ports` / `HostConfig.Healthcheck` 兼容回退；完成构建、单测、只读 Verify、Fake GUI 与自包含发布/安装包文件检查。**真实后端写入、真实日志/诊断、真实 GUI 与安装升级卸载未获授权，均未执行** —— 详见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)、[docs/CLI-COMPATIBILITY.md](docs/CLI-COMPATIBILITY.md)、[docs/ACCEPTANCE-v2.0.0.md](docs/ACCEPTANCE-v2.0.0.md) 与 [docs/RELEASE-READINESS-v2.0.0.md](docs/RELEASE-READINESS-v2.0.0.md)。
 
 ## 定位
 
@@ -67,6 +67,8 @@ wslc 3.0.x GA 公告点名的社区项目里有两个同构 GUI 客户端。逐�
 | 容器后端 | `Microsoft.WSL.Containers` 3.1.0 (wslc SDK) + `wslc` CLI 桥接（对齐 wslc 3.1.0） |
 
 ## 下载即用（预编译包）
+
+> 说明：仓库当前**尚未正式发布 v1.6.0–v2.0.0**；下面说明发布形态与构建方式。本轮仅本地生成 2.0.0 自包含发布目录与 Inno 安装包（未上传、未签名），未打 tag/建 release。
 
 到 [Releases](https://github.com/lengyuqu/wslcUI/releases) 下载，两种形态任选：
 
@@ -165,6 +167,13 @@ bash scripts/build-installer.sh     # 产物：bin/installer/wslcUI-<版本>-set
 - **字段证据与真实验收**：真实输出/已有可靠夹具只确认 `Name` 与 `Mounts[]`（wslc 2.9.9 实测）；v1.9.0 新增的 `State`/`RestartCount`/`Config`/`NetworkSettings`/`HostConfig` 字段按 Docker 风格兼容映射与合成夹具实现，**尚未在真实 wslc 3.1.0 容器上逐项验证**。本机只读核实 `wslc 3.1.0.0` 与 `inspect --help`；当前 `list -a --no-trunc` 为 0 个容器，未执行真实 inspect，也未创建/修改/删除任何真实容器。缺失或格式变化时界面保守显示不可用/部分可用，不猜测数值或状态。详见 [docs/CLI-COMPATIBILITY.md](docs/CLI-COMPATIBILITY.md)。
 - **Fake 与验收**：`FakeWslcClient` 实现诊断接口，提供运行/停止/异常退出、健康/不健康/检查中、无健康检查、缺字段、部分失败、查询失败、不支持、目标替换等可控场景，全部为内存合成数据，不启动真实 `wslc`、事件流或终端。`scripts/gui_acceptance_v190.py` 在隔离 Fake 环境中覆盖各状态、目标切换、错误恢复、亮/暗主题、窄窗口与相关功能入口，并检查无新增 `wslc.exe` 与 AppLog 无合成敏感标记。
 
+### v2.0.0 发布准备（未正式发布）
+
+- **隔离验收工具**：`scripts/verify-container-isolation.ps1` 默认拒绝写入（必须显式 `-ConfirmIsolatedEnvironment`、`-IsolationScope` 与已存在于 CLI 默认会话的 `-TestImage`）；生成唯一 `runId`/资源名/标签，写前检查名称冲突，`create`/`run -d` 用 `--cidfile` 获取并复核 64 位完整 ID，每次写操作前后按完整 ID 复验；不 `prune`、不 `pull`/`push`/`image rm`；可选卷/网络/宿主目录/端口/exec/cp 仅在显式开关下使用；失败/超时清理并区分 `PASS`/`FAIL`/`SKIP`/`NOT RUN`；报告不含环境变量值、凭据、完整 inspect 原文或真实日志。安全边界与手动恢复见 [docs/ACCEPTANCE-v2.0.0.md](docs/ACCEPTANCE-v2.0.0.md)。
+- **工具测试**：`scripts/tests/fake_wslc/FakeWslc.cs` + `scripts/tests/test_verify_container_isolation.py` 用 Fake wslc.exe 与隔离临时目录覆盖参数拒绝、名称冲突、身份不一致、create 失败/超时/缺 cidfile、日志失败、诊断可选字段、rm 失败、`-KeepResources`、路径边界与可选资源清理，**17 项全部通过**（不接触真实资源）。
+- **诊断兼容回退**：根据 `wslc 3.1.0.0` 二进制静态字段名线索，在 `ContainerInspectParser` 补充顶层 `Ports` 与 `HostConfig.Healthcheck` 回退（仍标注待真机确认，新增 2 个合成测试，单测 1150 项）。
+- **验证结果（本轮实际执行）**：Debug / x64 Release 构建 0 错误 0 警告；单测 **1150** 通过；只读 Verify **11 PASS / 0 FAIL / 7 NA**（ConPTY 仍 `0xC0000142`）；发布 exe Fake GUI v190 12/12、v180 5/5、v170 3/3 通过；`bin/installer/wslcUI-2.0.0-setup.exe` 已生成（未签名）；**真实后端写入/真实日志/真实 inspect/真实 GUI/安装升级卸载均 NOT RUN**（未获隔离授权），是正式发布阻塞项。详见 [docs/RELEASE-READINESS-v2.0.0.md](docs/RELEASE-READINESS-v2.0.0.md)。
+
 ## 已知缺口
 
 - `WslcSdkClient` 中**容器列举 / 启停 / 删除 / 日志 / inspect**、**网络 / 卷整套 CRUD**、**资源监控 stats**、**镜像构建**、**交互式终端**
@@ -250,7 +259,7 @@ dotnet test tests/wslcUI.Tests/wslcUI.Tests.csproj -p:Platform=x64 -c Debug
 dotnet run --project tools/wslcUI.Verify -p:Platform=x64 -c Debug -- --read-only
 ```
 
-v1.9.0 基线：单测 **1148** 项全部通过（v1.8.0 为 1110 项，v1.7.0 为 1052 项，v1.6.0 为 1029 项，v1.5.1 为 972 项）；Debug / x64 Release 构建均 0 错误 0 警告；只读 Verify **11 通过 / 0 失败 / 7 跳过**（ConPTY 预检仍为 `0xC0000142`，V5–V7 记 NA）。Fake 隔离 GUI 验收脚本 `scripts/gui_acceptance_v190.py` 覆盖诊断加载/成功/部分可用/未配置/后端不支持/目标失效/查询失败与恢复、运行中/已停止/异常退出/健康与不健康/无健康检查、目标切换、亮暗主题、窄窗口与日志/挂载入口，12 个场景全部通过，截图见 `docs/screenshots/v1.9.0/`（全部为合成数据，19 张）；`scripts/gui_acceptance_v180.py` / `v170.py` / `v160.py` 保留作日志/模板/创建流程回归。自包含 publish 后同步 **17 个 XBF**（含 `Views/DetailPaneView.xbf`）与 **2,272,408 字节**合并 PRI，发布 exe 在 Fake 隔离环境跑通 v190 全部 12 场景；**未构建 Inno 安装包**。**真实容器 inspect 新字段、真实日志/跟踪与真实创建验收未执行**（无明确隔离环境授权；当前环境无容器）。独立真实后端验收脚本仍为 `scripts/verify-container-isolation.ps1`（默认拒绝运行）。本轮只读 Verify 不写容器/镜像。
+v2.0.0 开发基线（未正式发布）：单测 **1150** 项全部通过（v1.9.0 为 1148 项，v1.8.0 为 1110 项，v1.7.0 为 1052 项，v1.6.0 为 1029 项，v1.5.1 为 972 项）；Debug / x64 Release 构建均 0 错误 0 警告；只读 Verify **11 通过 / 0 失败 / 7 跳过**（ConPTY 预检仍为 `0xC0000142`，V5–V7 记 NA）；隔离验收工具 Fake 测试 17 项全部通过。发布 exe 在隔离 Fake 环境通过 `scripts/gui_acceptance_v190.py` 全部 12 个场景、`gui_acceptance_v180.py` 5/5 场景、`gui_acceptance_v170.py` 3/3 场景；`gui_acceptance_v160.py` 的 failure/cancel/empty/light/compact 通过，main 场景旧 UIA 健康字段断言在当前布局下失败（脚本过旧，未计为通过）。自包含 publish 后同步 **17 个 XBF**（含 `Views/DetailPaneView.xbf`、`Views/LogDrawerView.xbf`）与 **2,272,408 字节**合并 PRI，并已生成 `bin/installer/wslcUI-2.0.0-setup.exe`（64,628,844 bytes，SHA-256 `ace406d539ddd9074a5915d06e6f03a303f2ef585f0c4e510a54531daecd1096`，未签名）。**真实容器创建/生命周期/日志跟踪/真实 inspect 新字段/真实 GUI/安装升级卸载均未执行**（无明确隔离环境授权；当前环境 0 容器）。独立真实后端验收脚本仍为 `scripts/verify-container-isolation.ps1`（默认拒绝运行），本轮只读 Verify 不写容器/镜像。
 
 环境前置自检：`powershell -ExecutionPolicy Bypass -File scripts\verify-env.ps1`。
 质量门与覆盖范围详见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) 第 7 节。
@@ -265,18 +274,21 @@ wslcUI/
 ├── Directory.Build.props         # dotnet CLI 构建 WinUI 3 所需的 AppxMSBuildToolsPath 修正
 ├── docs/
 │   ├── ARCHITECTURE.md           # 分层、镜像来源/创建架构决策、SDK 缺口与桥接策略、质量门
-│   ├── CLI-COMPATIBILITY.md      # v1.7.0 CLI 选项/目标 ID 兼容性矩阵与真实验收状态
+│   ├── CLI-COMPATIBILITY.md      # CLI 选项/目标 ID 兼容性矩阵与真实验收状态
+│   ├── ACCEPTANCE-v2.0.0.md      # 隔离验收工具安全边界、手动恢复与安装验收运行手册
+│   ├── RELEASE-READINESS-v2.0.0.md # v2.0.0 发布准备报告（真实后端/安装未执行项与阻塞）
 │   ├── TERMINAL-RENDER-DECISION.md
 │   └── ui-design/                # 设计方案与可交互原型
 ├── scripts/
 │   ├── verify-env.ps1            # 环境前置检查
+│   ├── verify-container-isolation.ps1 # 隔离环境真实后端验收（默认拒绝；唯一资源/身份复验/清理报告）
+│   ├── tests/                    # 隔离验收工具 Fake wslc 与 17 项自测（不接触真实资源）
 │   ├── sync-winui-resources.sh   # 自动同步全部 XBF + PRI（发布/安装包共用）
 │   ├── build-installer.sh        # 自包含发布 → 同步资源 → Inno Setup
 │   ├── gui_acceptance_v160.py    # Fake 隔离 GUI 验收（需 pywinauto/Pillow）
 │   ├── gui_acceptance_v170.py    # v1.7.0 模板主流程/亮暗主题/窄窗口 Fake GUI 验收
 │   ├── gui_acceptance_v180.py    # v1.8.0 日志抽屉 Fake GUI 验收（合成日志/隔离环境）
-│   ├── gui_acceptance_v190.py    # v1.9.0 诊断分区/各状态/错误恢复/亮暗/窄窗口 Fake GUI 验收（合成数据）
-│   └── verify-container-isolation.ps1 # 隔离环境真实后端验收（默认拒绝，交付未执行）
+│   └── gui_acceptance_v190.py    # v1.9.0 诊断分区/各状态/错误恢复/亮暗/窄窗口 Fake GUI 验收（合成数据）
 ├── src/wslcUI/
 │   ├── wslcUI.csproj
 │   ├── App.xaml(.cs)             # DI 容器 + 启动
