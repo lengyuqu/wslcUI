@@ -1,5 +1,6 @@
 # wslcUI v2.0.0 发布准备报告
 
+> 本文记录发布准备阶段的检查结果，实际发行文件与校验值见 [GitHub v2.0.0](https://github.com/lengyuqu/wslcUI/releases/tag/v2.0.0)。
 > 日期：2026-12-23（Asia/Shanghai）  
 > 分支：`codex/v2.0.0-release-readiness`（从 `origin/main` `dbd4dc8` 创建）  
 > 状态：**发布准备完成一部分；真实后端验收与安装/升级/卸载验收未执行，v2.0.0 尚未正式发布，也未打 tag / 建 PR / 建 release。** 后续：功能分支 `c8cd914` 已推送 origin，已合入 `main` `bcb9f9c` 并推送 `origin/main`。  
